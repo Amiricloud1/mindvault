@@ -106,6 +106,9 @@ pub const LEASE_PAGE_CAP: u32 = 20;
 /// Maximum number of buyer addresses accepted by one `grant_buyer_access` or
 /// `revoke_buyer_access` call (#404).
 pub const MAX_ALLOWLIST_BATCH: u32 = 20;
+/// Longest subscription period accepted by `set_subscription_plan`: 366 days
+/// in seconds (#407).
+pub const MAX_SUBSCRIPTION_PERIOD_SECS: u64 = 366 * 24 * 60 * 60;
 pub const TOP_TAGS_CAP: u32 = 20;
 /// Maximum number of resources that can be registered in a single batch
 /// via `register_batch`. Keeps execution bounded and prevents transaction
@@ -350,6 +353,14 @@ pub const METHOD_SCHEMA: &[(&str, &str)] = &[
     ("grant_buyer_access", "creator"),
     ("revoke_buyer_access", "creator"),
     ("has_buyer_access", "—"),
+    // ── Subscriptions (#407) ──────────────────────────────────────────────
+    ("set_subscription_plan", "creator"),
+    ("get_subscription_plan", "—"),
+    ("disable_subscription_plan", "creator"),
+    ("subscribe", "settler + holder"),
+    ("extend_subscription", "settler + holder"),
+    ("subscription_status", "—"),
+    ("get_subscription", "—"),
     ("lease_price", "—"),
     ("list_holder_leases_page", "—"),
     // ── TTL ───────────────────────────────────────────────────────────────
@@ -427,6 +438,9 @@ pub const ERROR_SCHEMA: &[(u32, &str, &str)] = &[
     (53, "RecoveryAdminNotSet", "`recover_admin` was called but no recovery admin is configured."),
     (54, "InvalidRepairCursor", "`repair_index_chunk` received a cursor past the current `Count`, which would claim index slots the repair never wrote."),
     (55, "BuyerNotAllowlisted", "The resource uses `AccessPolicy::Allowlist` and the buyer (or lease holder) has not been granted access via `grant_buyer_access`. Returned by `record_payment`, `record_payment_idempotent`, `buy_lease`, `renew_lease`, and `record_lease`."),
+    (56, "InvalidSubscriptionPlan", "`set_subscription_plan` received a `period_secs` outside `1..=MAX_SUBSCRIPTION_PERIOD_SECS`, a `price_per_period` outside `(0, MAX_PRICE]`, or a `grace_secs` greater than `period_secs`."),
+    (57, "SubscriptionPlanInactive", "`subscribe` or `extend_subscription` was called on a resource with no subscription plan, or with a disabled one. Existing subscriptions are unaffected."),
+    (58, "SubscriptionOverflow", "Adding the plan's `period_secs` to the subscription start overflowed `u64`."),
 ];
 
 /// Canonical list of every event topic this contract emits, paired with a
@@ -533,6 +547,12 @@ pub const EVENT_SCHEMA: &[(&str, &str)] = &[
     ("accpolicy", "AccessPolicy (Public | Allowlist)"),
     ("alwgrant", "Vec<Address> (buyers granted access)"),
     ("alwrevoke", "Vec<Address> (buyers whose access was revoked)"),
+    ("subplan", "SubscriptionPlan { period_secs, price_per_period, grace_secs, active }"),
+    ("subdisbl", "SubscriptionPlan { period_secs, price_per_period, grace_secs, active }"),
+    (
+        "subscribe",
+        "Subscription { resource_id, holder, expiry_timestamp, grace_secs, amount, tx_hash, recorded_at }",
+    ),
     ("attrevk", "(verifier: Address, reason_hash: String)"),
     ("refwin", "(old_window_ledgers: u32, new_window_ledgers: u32)"),
     (
@@ -1076,6 +1096,11 @@ pub enum AuxKey {
     /// resource (#404). Present with `true` while the buyer is authorized;
     /// removed on revocation. Value type: `bool`.
     BuyerAllowlist(String, Address),
+    /// Subscription plan for a resource (#407). Value type: `SubscriptionPlan`.
+    SubscriptionPlan(String),
+    /// Paid subscription term for `(resource_id, holder)` (#407). Value type:
+    /// `Subscription`. Kept after expiry so `subscribe` can extend from history.
+    Subscription(String, Address),
 }
 
 /// Payload of every role grant/revoke event (`addverif`/`rmverif`,
@@ -1400,6 +1425,53 @@ pub struct Lease {
     pub recorded_at: u32,
 }
 
+/// Creator-defined recurring access plan for a resource (#407).
+///
+/// `period_secs` is the length of one paid term and `price_per_period` its
+/// price in USDC stroops. `grace_secs` is the window after a term ends in which
+/// access still counts as `GracePeriod`. `active = false` blocks new
+/// subscriptions and extensions but never shortens a paid term.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubscriptionPlan {
+    pub period_secs: u64,
+    pub price_per_period: i128,
+    pub grace_secs: u64,
+    pub active: bool,
+}
+
+/// A holder's paid subscription term on a resource (#407). The grace window
+/// is copied from the plan when the term is recorded, so later plan changes
+/// do not alter it.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct Subscription {
+    pub resource_id: String,
+    pub holder: Address,
+    /// First ledger timestamp (seconds) after the paid term.
+    pub expiry_timestamp: u64,
+    pub grace_secs: u64,
+    /// Amount paid for the most recent term, in USDC stroops.
+    pub amount: i128,
+    /// Stellar transaction hash of the USDC transfer (non-empty, max 128 bytes).
+    pub tx_hash: String,
+    /// Ledger timestamp (seconds) at which the term was recorded.
+    pub recorded_at: u64,
+}
+
+/// Access state of a subscription at a given ledger timestamp (#407).
+///
+/// `Active` while `now < expiry_timestamp`, `GracePeriod` while
+/// `expiry_timestamp <= now < expiry_timestamp + grace_secs`, and `Expired`
+/// from `expiry_timestamp + grace_secs` onward.
+#[contracttype]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum SubscriptionStatus {
+    Active,
+    GracePeriod,
+    Expired,
+}
+
 /// One bounded page of a holder's currently active, unexpired leases.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
@@ -1502,6 +1574,15 @@ pub enum Error {
     /// The resource uses `AccessPolicy::Allowlist` and the buyer (or lease
     /// holder) is not on its allowlist (#404).
     BuyerNotAllowlisted = 55,
+    /// A subscription plan's period, price, or grace window is out of range
+    /// (#407): `period_secs` must be in `1..=MAX_SUBSCRIPTION_PERIOD_SECS`,
+    /// `price_per_period` in `(0, MAX_PRICE]`, and `grace_secs <= period_secs`.
+    InvalidSubscriptionPlan = 56,
+    /// The resource has no subscription plan, or the plan is disabled, so no
+    /// new subscription or extension can be recorded (#407).
+    SubscriptionPlanInactive = 57,
+    /// Adding the plan period to the subscription start overflowed `u64` (#407).
+    SubscriptionOverflow = 58,
 }
 
 mod admin_nomination_cancel;
@@ -5332,6 +5413,141 @@ impl VaultRegistry {
         Ok(Self::buyer_has_access(&env, &id, &buyer))
     }
 
+    /// Create or replace the subscription plan for `id` (#407). Creator-authorized.
+    ///
+    /// Errors `InvalidSubscriptionPlan` when `period_secs` is outside
+    /// `1..=MAX_SUBSCRIPTION_PERIOD_SECS`, `price_per_period` is outside
+    /// `(0, MAX_PRICE]`, or `grace_secs > period_secs`. A replacement changes
+    /// the price and grace for new terms only: recorded subscriptions keep
+    /// theirs. Emits `subplan`.
+    pub fn set_subscription_plan(
+        env: Env,
+        id: String,
+        period_secs: u64,
+        price_per_period: i128,
+        grace_secs: u64,
+    ) -> Result<(), Error> {
+        Self::require_not_paused(&env)?;
+        Self::validate_resource_id(&id)?;
+        if period_secs == 0
+            || period_secs > MAX_SUBSCRIPTION_PERIOD_SECS
+            || price_per_period <= 0
+            || price_per_period > MAX_PRICE
+            || grace_secs > period_secs
+        {
+            return Err(Error::InvalidSubscriptionPlan);
+        }
+        let resource = Self::load(&env, &id)?;
+        resource.creator.require_auth();
+        Self::ensure_mutable(&resource)?;
+
+        let plan = SubscriptionPlan {
+            period_secs,
+            price_per_period,
+            grace_secs,
+            active: true,
+        };
+        let key = AuxKey::SubscriptionPlan(id.clone());
+        env.storage().persistent().set(&key, &plan);
+        Self::bump_persistent(&env, &key);
+        env.events().publish((symbol_short!("subplan"), id), plan);
+        Ok(())
+    }
+
+    /// Stop new subscriptions and extensions for `id` (#407). Creator-authorized.
+    ///
+    /// Existing terms are untouched: holders keep access until their paid
+    /// expiry and grace window end, and `subscription_status` does not change.
+    /// Errors `NotFound` if the resource has no plan. Emits `subdisbl`.
+    pub fn disable_subscription_plan(env: Env, id: String) -> Result<(), Error> {
+        Self::require_not_paused(&env)?;
+        Self::validate_resource_id(&id)?;
+        let resource = Self::load(&env, &id)?;
+        resource.creator.require_auth();
+        Self::ensure_mutable(&resource)?;
+
+        let key = AuxKey::SubscriptionPlan(id.clone());
+        let mut plan: SubscriptionPlan = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(Error::NotFound)?;
+        plan.active = false;
+        env.storage().persistent().set(&key, &plan);
+        Self::bump_persistent(&env, &key);
+        env.events().publish((symbol_short!("subdisbl"), id), plan);
+        Ok(())
+    }
+
+    /// Return the subscription plan for `id`. Errors `NotFound` if none was set.
+    pub fn get_subscription_plan(env: Env, id: String) -> Result<SubscriptionPlan, Error> {
+        Self::validate_resource_id(&id)?;
+        env.storage()
+            .persistent()
+            .get(&AuxKey::SubscriptionPlan(id))
+            .ok_or(Error::NotFound)
+    }
+
+    /// Record a settler-confirmed subscription payment for `holder` (#407),
+    /// starting a new paid term at `max(now, current_expiry)` with the plan's
+    /// `period_secs`. Works like `record_lease`: the settler role, `holder`
+    /// authorization, the payment pause and the buyer allowlist are all
+    /// enforced. `amount` must equal the plan's `price_per_period`.
+    ///
+    /// Errors `SubscriptionPlanInactive` when the plan is missing or disabled,
+    /// `ResourceNotMutable` when the resource is not `Listed`,
+    /// `PaymentAmountMismatch`, and `SubscriptionOverflow`. Emits `subscribe`.
+    pub fn subscribe(
+        env: Env,
+        settler: Address,
+        holder: Address,
+        resource_id: String,
+        amount: i128,
+        tx_hash: String,
+    ) -> Result<Subscription, Error> {
+        Self::record_subscription(env, settler, holder, resource_id, amount, tx_hash, false)
+    }
+
+    /// Extend an existing subscription with one more paid term (#407). Same
+    /// checks and extension math as `subscribe`, but requires an existing
+    /// subscription record and fails with `NotFound` otherwise. Emits `subscribe`.
+    pub fn extend_subscription(
+        env: Env,
+        settler: Address,
+        holder: Address,
+        resource_id: String,
+        amount: i128,
+        tx_hash: String,
+    ) -> Result<Subscription, Error> {
+        Self::record_subscription(env, settler, holder, resource_id, amount, tx_hash, true)
+    }
+
+    /// Access state of `holder`'s subscription to `resource_id` at the current
+    /// ledger timestamp (#407). Errors `NotFound` if the holder never subscribed.
+    pub fn subscription_status(
+        env: Env,
+        holder: Address,
+        resource_id: String,
+    ) -> Result<SubscriptionStatus, Error> {
+        Self::validate_resource_id(&resource_id)?;
+        let subscription = Self::load_subscription(&env, &resource_id, &holder)?;
+        Ok(Self::subscription_status_at(
+            &subscription,
+            env.ledger().timestamp(),
+        ))
+    }
+
+    /// Return the recorded subscription term for `(holder, resource_id)`.
+    /// Errors `NotFound` if none exists.
+    pub fn get_subscription(
+        env: Env,
+        holder: Address,
+        resource_id: String,
+    ) -> Result<Subscription, Error> {
+        Self::validate_resource_id(&resource_id)?;
+        Self::load_subscription(&env, &resource_id, &holder)
+    }
+
     /// Renew an active lease before expiry with no access gap.
     ///
     /// Extends the lease's `expiry_ledger` by the duration of `tier` added on
@@ -6781,6 +6997,103 @@ impl VaultRegistry {
 
     fn lease_grants_access(env: &Env, lease: &Lease) -> bool {
         lease.state == LeaseState::Active && env.ledger().sequence() < lease.expiry_ledger
+    }
+
+    /// Shared body of `subscribe` (`must_exist = false`) and `extend_subscription`
+    /// (`must_exist = true`). Both start the new term at `max(now, expiry)`.
+    fn record_subscription(
+        env: Env,
+        settler: Address,
+        holder: Address,
+        resource_id: String,
+        amount: i128,
+        tx_hash: String,
+        must_exist: bool,
+    ) -> Result<Subscription, Error> {
+        settler.require_auth();
+        if !Self::is_settler(env.clone(), settler) {
+            return Err(Error::NotSettler);
+        }
+        holder.require_auth();
+        Self::require_not_paused(&env)?;
+        Self::require_not_payments_paused(&env)?;
+        Self::validate_resource_id(&resource_id)?;
+        Self::validate_payment_amount(amount)?;
+        Self::validate_tx_hash(&tx_hash)?;
+
+        let resource = Self::load(&env, &resource_id)?;
+        if resource.state != ResourceState::Listed {
+            return Err(Error::ResourceNotMutable);
+        }
+        Self::require_buyer_access(&env, &resource_id, &holder)?;
+
+        let plan: SubscriptionPlan = env
+            .storage()
+            .persistent()
+            .get(&AuxKey::SubscriptionPlan(resource_id.clone()))
+            .ok_or(Error::SubscriptionPlanInactive)?;
+        if !plan.active {
+            return Err(Error::SubscriptionPlanInactive);
+        }
+        if amount != plan.price_per_period {
+            return Err(Error::PaymentAmountMismatch);
+        }
+
+        let key = AuxKey::Subscription(resource_id.clone(), holder.clone());
+        let existing: Option<Subscription> = env.storage().persistent().get(&key);
+        if must_exist && existing.is_none() {
+            return Err(Error::NotFound);
+        }
+
+        // Extension is anchored at the later of now and the current expiry, so
+        // paying early never loses the unused part of the current term.
+        let now = env.ledger().timestamp();
+        let start = existing
+            .as_ref()
+            .map_or(now, |current| current.expiry_timestamp.max(now));
+        let expiry_timestamp = start
+            .checked_add(plan.period_secs)
+            .ok_or(Error::SubscriptionOverflow)?;
+
+        let subscription = Subscription {
+            resource_id: resource_id.clone(),
+            holder,
+            expiry_timestamp,
+            grace_secs: plan.grace_secs,
+            amount,
+            tx_hash,
+            recorded_at: now,
+        };
+        env.storage().persistent().set(&key, &subscription);
+        Self::bump_persistent(&env, &key);
+        env.events()
+            .publish((symbol_short!("subscribe"), resource_id), subscription.clone());
+        Ok(subscription)
+    }
+
+    fn load_subscription(
+        env: &Env,
+        resource_id: &String,
+        holder: &Address,
+    ) -> Result<Subscription, Error> {
+        env.storage()
+            .persistent()
+            .get(&AuxKey::Subscription(resource_id.clone(), holder.clone()))
+            .ok_or(Error::NotFound)
+    }
+
+    /// Classify a subscription at `now` (seconds). Boundaries: `Active` while
+    /// `now < expiry`, `GracePeriod` for `expiry <= now < expiry + grace`, and
+    /// `Expired` from `expiry + grace` on. The addition saturates, so a
+    /// pathological grace window never wraps.
+    fn subscription_status_at(subscription: &Subscription, now: u64) -> SubscriptionStatus {
+        if now < subscription.expiry_timestamp {
+            SubscriptionStatus::Active
+        } else if now < subscription.expiry_timestamp.saturating_add(subscription.grace_secs) {
+            SubscriptionStatus::GracePeriod
+        } else {
+            SubscriptionStatus::Expired
+        }
     }
 
     /// Stored access policy for `id`, defaulting to `Public` when none was set.
