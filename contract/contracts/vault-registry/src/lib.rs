@@ -3148,7 +3148,14 @@ impl VaultRegistry {
     /// This is useful for server-side bulk validation before publishing or
     /// reconciliation — callers can check many IDs in a single contract
     /// invocation instead of one round-trip per ID.
-    pub fn exists_many(env: Env, ids: Vec<String>) -> Vec<bool> {
+    ///
+    /// Capped at [`MAX_BATCH_READ`] (20) IDs. The cap is checked before any
+    /// storage read, so an oversized call fails with `BatchTooLarge` instead
+    /// of reading an unbounded number of entries (#406).
+    pub fn exists_many(env: Env, ids: Vec<String>) -> Result<Vec<bool>, Error> {
+        if ids.len() > MAX_BATCH_READ {
+            return Err(Error::BatchTooLarge);
+        }
         let mut result: Vec<bool> = Vec::new(&env);
         for i in 0..ids.len() {
             let id = ids.get(i).unwrap();
@@ -3165,7 +3172,7 @@ impl VaultRegistry {
             };
             result.push_back(found);
         }
-        result
+        Ok(result)
     }
 
     /// Get the owner address of a resource. Errors with `NotFound` if it does not exist.
