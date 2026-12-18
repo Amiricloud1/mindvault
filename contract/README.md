@@ -378,6 +378,11 @@ See [`docs/adr-fee-config.md`](../docs/adr-fee-config.md) for the full design ra
 | `settle_lease(settler, resource_id, holder)`                                 | `settler`                                                | `settler: Address`; `resource_id: String`; `holder: Address`                                                                                                                                                                                         | `Result<Lease, Error>`                 | Advance a `Pending` lease to `Active`. Errors `NotFound` without a lease and `InvalidPaymentTransition` if it is not `Pending`. Emits `leasesetl`.                                                                                                                                                        |
 | `revoke_lease(resource_id, holder)`                                          | `creator`                                                | `resource_id: String`; `holder: Address`                                                                                                                                                                                                             | `Result<Lease, Error>`                 | Revoke a `Pending` or `Active` lease; terminal and immediate. Errors `NotFound` without a lease and `InvalidPaymentTransition` if already `Revoked`. Emits `leaserevk`.                                                                                                                                  |
 | `get_lease(resource_id, holder)`                                             | —                                                        | `resource_id: String`; `holder: Address`                                                                                                                                                                                                             | `Result<Lease, Error>`                 | Fetch the lease recorded for the pair, whatever its state. Errors `NotFound` if none exists. Bumps the entry's TTL.                                                                                                                                                                                      |
+| `set_access_policy(id, policy)` | `creator` | `id: String`; `policy: AccessPolicy` — `Public` (default) or `Allowlist`. | `Result<(), Error>` | Sets who may purchase or lease the resource. Blocked while the registry is paused; errors `NotFound`, `ResourceNotMutable`. Switching back and forth keeps existing grants. Emits `accpolicy`. |
+| `get_access_policy(id)` | — | `id: String` | `Result<AccessPolicy, Error>` | Returns `Public` when no policy has been set. Errors `NotFound`. |
+| `grant_buyer_access(id, buyers)` | `creator` | `id: String`; `buyers: Vec<Address>` — at most `MAX_ALLOWLIST_BATCH` (20) per call. | `Result<(), Error>` | Adds buyers to the allowlist. Errors `BatchTooLarge`, `NotFound`, `ResourceNotMutable`. Emits `alwgrant`. |
+| `revoke_buyer_access(id, buyers)` | `creator` | `id: String`; `buyers: Vec<Address>` — at most `MAX_ALLOWLIST_BATCH` (20) per call. | `Result<(), Error>` | Removes buyers from the allowlist. Affects future purchases and leases only; receipts and leases already recorded keep their terms. Errors `BatchTooLarge`, `NotFound`, `ResourceNotMutable`. Emits `alwrevoke`. |
+| `has_buyer_access(id, buyer)` | — | `id: String`; `buyer: Address` | `Result<bool, Error>` | `true` for any buyer on a `Public` resource, and for allowlisted buyers on an `Allowlist` resource. Errors `NotFound`. |
 | `lease_is_active(resource_id, holder)`                                       | —                                                        | `resource_id: String`; `holder: Address`                                                                                                                                                                                                             | `bool`                                 | `true` while a lease exists for the pair, is `Active`, and the current ledger is below its `expiry_ledger`. Never errors.                                                                                                                                                                                 |
 | `lease_price(resource_id, tier)`                                             | —                                                        | `resource_id: String`; `tier: LeaseTier`                                                                                                                                                                                                             | `Result<i128, Error>`                  | The resource's current price times the tier multiplier (`LEASE_HOUR_MULTIPLIER` 1, `LEASE_DAY_MULTIPLIER` 5, `LEASE_WEEK_MULTIPLIER` 20). Errors `NotFound` for an unknown resource.                                                                                                                     |
 | `list_holder_leases_page(holder, cursor, limit)`                             | —                                                        | `holder: Address`; `cursor: u32` — global resource index; `limit: u32` — scanned entries, capped at 20                                                                                                                                             | `LeasePage`                             | List active, unexpired leases in registration order. Cursor uses the global resource catalog; expired, revoked, and other-holder leases are skipped. A zero limit returns an empty page without advancing the cursor.                                                                                     |
@@ -684,6 +689,7 @@ if (page.next_cursor !== null) {
 | `52` | `AdminAlreadySet` | `bootstrap_dual_admin` was called after an admin was already set. |
 | `53` | `RecoveryAdminNotSet` | `recover_admin` was called but no recovery admin is configured. |
 | `54` | `InvalidRepairCursor` | `repair_index_chunk` received a cursor past the current `Count`, which would claim index slots the repair never wrote. |
+| `55` | `BuyerNotAllowlisted` | The resource uses `AccessPolicy::Allowlist` and the buyer (or lease holder) has not been granted access via `grant_buyer_access`. Returned by `record_payment`, `record_payment_idempotent`, `buy_lease`, `renew_lease`, and `record_lease`. |
 
 #### Error budget
 
@@ -784,6 +790,9 @@ apart, so update all three together.
 | `leasesetl` | `Lease { resource_id, holder, tier, start_ledger, expiry_ledger, amount, tx_hash, state, recorded_at }` | `settle_lease()` succeeds |
 | `leaserevk` | `Lease { resource_id, holder, tier, start_ledger, expiry_ledger, amount, tx_hash, state, recorded_at }` | `revoke_lease()` succeeds |
 | `leasernw`  | `Lease { resource_id, holder, tier, start_ledger, expiry_ledger, amount, tx_hash, state, recorded_at }` | `renew_lease()` succeeds |
+| `accpolicy` | `AccessPolicy` (`Public` or `Allowlist`) | `set_access_policy()` succeeds |
+| `alwgrant`  | `Vec<Address>` of buyers granted access | `grant_buyer_access()` succeeds |
+| `alwrevoke` | `Vec<Address>` of buyers whose access was revoked | `revoke_buyer_access()` succeeds |
 | `attrevk`   | `(verifier: Address, reason_hash: String)`                                               | `revoke_attestation()` succeeds                            |
 | `refwin`    | `(old_window_ledgers: u32, new_window_ledgers: u32)`                                     | `set_refund_window()` succeeds                             |
 | `refund`    | `RefundReceipt { refund_id, payment_receipt_id, resource_id, recipient, amount, tx_hash, initiated_by, recorded_at, admin_override, remaining_balance }` | `record_creator_refund()` or `record_admin_refund()` succeeds |
@@ -1008,6 +1017,20 @@ Settler recovery entry points emit the exact same `(symbol_short!("anchrfail"), 
 | `retry_anchor_purchase_receipt` | `receipt_hash` empty or over 128 bytes | `InvalidReceiptHash` |
 | `retry_anchor_purchase_receipt` | `receipt_hash` differs from the recorded payment's `tx_hash` | `ReceiptHashMismatch` |
 | `retry_anchor_purchase_receipt` | Pair already anchored with a different hash | `DuplicateReceipt` |
+
+### Buyer allowlist (#404)
+
+Every resource starts with `AccessPolicy::Public`: any Stellar address may
+purchase or lease it. A creator can switch a resource to `Allowlist` with
+`set_access_policy`, which restricts `record_payment`,
+`record_payment_idempotent`, `buy_lease`, `renew_lease`, and `record_lease` to
+buyers added with `grant_buyer_access` (at most `MAX_ALLOWLIST_BATCH` addresses
+per call). Other buyers get `BuyerNotAllowlisted`.
+
+`revoke_buyer_access` blocks future purchases and renewals only. Payment
+receipts, purchase receipts, and leases recorded before the revocation keep
+their terms, and `lease_is_active` still reports an unexpired lease until its
+expiry. `has_buyer_access` answers the purchase check for a given buyer.
 
 ### Time-limited access leases
 
