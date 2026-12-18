@@ -15,6 +15,7 @@ extern crate alloc;
 mod anchor_status;
 mod attestation_hash;
 mod capability_version;
+mod permit;
 mod role_events;
 pub use anchor_status::AnchorStatus;
 pub use attestation_hash::TaggedAttestationHash;
@@ -146,6 +147,11 @@ pub const RESOURCE_SCHEMA_VERSION: u32 = 6;
 /// [`PaymentReceipt`]. Stellar transaction hashes are 64 hex characters
 /// (32 bytes), but we allow up to 128 to accommodate future hash formats
 /// (e.g. a `sha256:` prefixed hex string).
+/// Domain tag prefixed to every creator-signed registration permit preimage
+/// (`register_with_permit`), so a signature over another message format can
+/// never be replayed as a permit.
+pub const PERMIT_DOMAIN_TAG: &str = "REGISTER_PERMIT";
+
 pub const MAX_TX_HASH_LEN: u32 = 128;
 
 /// Maximum byte length of a caller-assigned payment `receipt_id`.
@@ -175,6 +181,8 @@ pub const METHOD_SCHEMA: &[(&str, &str)] = &[
     ("register", "creator"),
     ("register_with_hash", "creator"),
     ("register_with_memo", "creator"),
+    ("register_with_permit", "relayer + creator (Ed25519 permit)"),
+    ("get_permit_nonce", "—"),
     ("register_batch", "creator"),
     ("set_price", "creator"),
     ("set_price_many", "creator"),
@@ -417,6 +425,9 @@ pub const ERROR_SCHEMA: &[(u32, &str, &str)] = &[
     (52, "AdminAlreadySet", "`bootstrap_dual_admin` was called after an admin was already set."),
     (53, "RecoveryAdminNotSet", "`recover_admin` was called but no recovery admin is configured."),
     (54, "InvalidRepairCursor", "`repair_index_chunk` received a cursor past the current `Count`, which would claim index slots the repair never wrote."),
+    (55, "PermitExpired", "`register_with_permit` was called after the permit's `deadline` (ledger timestamp)."),
+    (56, "InvalidPermitNonce", "`register_with_permit` nonce does not match the creator's current `get_permit_nonce` value (replay or stale permit)."),
+    (57, "PermitSignerMismatch", "`creator_public_key` does not match the Ed25519 key backing the `creator` account address."),
 ];
 
 /// Canonical list of every event topic this contract emits, paired with a
@@ -431,6 +442,7 @@ pub const ERROR_SCHEMA: &[(u32, &str, &str)] = &[
 pub const EVENT_SCHEMA: &[(&str, &str)] = &[
     ("register", "Resource"),
     ("regmemo", "memo_hash: BytesN<32>"),
+    ("regpermt", "PermitRegistered { creator, relayer, nonce }"),
     (
         "setprice",
         "PriceUpdated { id, old_price, new_price, updater }",
@@ -1056,6 +1068,21 @@ pub enum AuxKey {
     /// Cumulative resale royalty capture audit summary for a resource. Value
     /// type: `ResaleRoyaltySummary`.
     ResaleRoyaltySummary(String),
+    /// Next expected nonce for creator-signed registration permits. Starts at
+    /// `0` and increases by one on every successful `register_with_permit`.
+    /// Value type: `u64`.
+    PermitNonce(Address),
+}
+
+/// Payload of the `regpermt` event emitted by `register_with_permit`. Records
+/// which creator authorised the registration, which relayer submitted it, and
+/// the permit nonce it consumed.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PermitRegistered {
+    pub creator: Address,
+    pub relayer: Address,
+    pub nonce: u64,
 }
 
 /// Payload of every role grant/revoke event (`addverif`/`rmverif`,
@@ -1467,6 +1494,15 @@ pub enum Error {
     /// A `repair_index_chunk` cursor exceeded the current `Count`, which would
     /// claim index slots the repair never wrote.
     InvalidRepairCursor = 54,
+    /// `register_with_permit` deadline has passed (ledger timestamp is after
+    /// the permit's `deadline`).
+    PermitExpired = 55,
+    /// `register_with_permit` nonce does not match the creator's stored
+    /// `get_permit_nonce` value, so the permit was already used or is stale.
+    InvalidPermitNonce = 56,
+    /// `creator_public_key` does not match the Ed25519 key that backs the
+    /// `creator` account address.
+    PermitSignerMismatch = 57,
 }
 
 mod admin_nomination_cancel;
@@ -1503,6 +1539,100 @@ impl VaultRegistry {
     ) -> Result<(), Error> {
         creator.require_auth();
         Self::register_internal(env, creator, id, price, metadata, tags, None, None)
+    }
+
+    /// Register a resource on behalf of a creator who signed the registration
+    /// off-chain (gas-sponsored or relayer-submitted flow).
+    ///
+    /// `relayer` must authorise the transaction and pays the fee; `creator` does
+    /// not sign the transaction. Instead `signature` is a 64-byte Ed25519
+    /// signature by `creator_public_key` over the domain-separated preimage
+    /// described in `permit.rs`: the network id, this contract's address, the
+    /// `REGISTER_PERMIT` tag, `creator_public_key`, `nonce`, `deadline`, and a
+    /// SHA-256 digest of `(id, price, metadata, tags)`.
+    ///
+    /// Errors deterministically:
+    /// - [`Error::PermitSignerMismatch`] — `creator_public_key` is not the key
+    ///   behind the `creator` account address
+    /// - [`Error::InvalidPermitNonce`] — `nonce` is not the creator's current
+    ///   permit nonce (replayed or stale permit)
+    /// - [`Error::PermitExpired`] — ledger timestamp is after `deadline`
+    /// - a signature that does not verify traps (the invocation reverts)
+    /// - all validation errors of `register`, plus [`Error::ContractPaused`]
+    ///
+    /// On success the nonce is incremented, so each permit is single-use, and
+    /// the resource is registered under `creator`. Emits `register` followed by
+    /// `regpermt` (`PermitRegistered`).
+    pub fn register_with_permit(
+        env: Env,
+        relayer: Address,
+        creator: Address,
+        creator_public_key: BytesN<32>,
+        id: String,
+        price: i128,
+        metadata: String,
+        tags: Vec<String>,
+        nonce: u64,
+        deadline: u64,
+        signature: BytesN<64>,
+    ) -> Result<(), Error> {
+        relayer.require_auth();
+        Self::require_not_paused(&env)?;
+
+        let bound_key = permit::account_key(&env, &creator)?;
+        if bound_key != creator_public_key {
+            return Err(Error::PermitSignerMismatch);
+        }
+
+        let nonce_key = AuxKey::PermitNonce(creator.clone());
+        let expected: u64 = env.storage().persistent().get(&nonce_key).unwrap_or(0);
+        if nonce != expected {
+            return Err(Error::InvalidPermitNonce);
+        }
+        let next = expected.checked_add(1).ok_or(Error::InvalidPermitNonce)?;
+
+        let payload = permit::payload_hash(&env, &id, price, &metadata, &tags);
+        permit::verify(
+            &env,
+            &creator_public_key,
+            nonce,
+            deadline,
+            &payload,
+            &signature,
+        )?;
+
+        env.storage().persistent().set(&nonce_key, &next);
+        Self::bump_persistent(&env, &nonce_key);
+
+        Self::register_internal(
+            env.clone(),
+            creator.clone(),
+            id,
+            price,
+            metadata,
+            tags,
+            None,
+            None,
+        )?;
+        env.events().publish(
+            (symbol_short!("regpermt"), creator.clone()),
+            PermitRegistered {
+                creator,
+                relayer,
+                nonce,
+            },
+        );
+        Ok(())
+    }
+
+    /// Next expected `register_with_permit` nonce for `creator`. `0` if the
+    /// creator has never used a permit.
+    pub fn get_permit_nonce(env: Env, creator: Address) -> u64 {
+        let key = AuxKey::PermitNonce(creator);
+        if env.storage().persistent().has(&key) {
+            Self::bump_persistent(&env, &key);
+        }
+        env.storage().persistent().get(&key).unwrap_or(0)
     }
 
     /// Register a new resource together with an optional immutable digest of
