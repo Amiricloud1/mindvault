@@ -2075,7 +2075,8 @@ impl VaultRegistry {
     ) -> String {
         let id_bytes = Self::string_bytes(&id);
         let mut preimage = Bytes::from_slice(&env, ATTESTATION_HASH_DOMAIN.as_bytes());
-        preimage.extend_from_array(&(id_bytes.len() as u32).to_be_bytes());
+        let id_len = u32::try_from(id_bytes.len()).expect("contract id length fits in u32");
+        preimage.extend_from_array(&id_len.to_be_bytes());
         preimage.extend_from_slice(&id_bytes);
         preimage.extend_from_array(&(status as u32).to_be_bytes());
         preimage.append(&document_hash.into());
@@ -2299,7 +2300,7 @@ impl VaultRegistry {
             &previous_owner,
             &new_creator,
             basis_price,
-        );
+        )?;
         Ok(())
     }
 
@@ -2358,7 +2359,7 @@ impl VaultRegistry {
             &previous_owner,
             &pending_owner,
             basis_price,
-        );
+        )?;
         Ok(())
     }
 
@@ -5668,7 +5669,7 @@ impl VaultRegistry {
             &previous_owner,
             &new_creator,
             basis_price,
-        );
+        )?;
 
         // Emit the terms-aware event for callers that need the full context.
         env.events().publish(
@@ -6224,7 +6225,7 @@ impl VaultRegistry {
             .unwrap_or(0);
         let next = if delta > 0 {
             current
-                .checked_add(delta as u32)
+                .checked_add(delta.unsigned_abs())
                 .expect("listed count overflow")
         } else {
             current
@@ -6491,7 +6492,7 @@ impl VaultRegistry {
         let current = Self::creator_listed(env, creator);
         let next = if delta > 0 {
             current
-                .checked_add(delta as u32)
+                .checked_add(delta.unsigned_abs())
                 .expect("creator listed count overflow")
         } else {
             current
