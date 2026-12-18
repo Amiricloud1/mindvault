@@ -11631,3 +11631,4 @@ include!("test/top_tags.rs");
 include!("test/metadata_pointers.rs");
 include!("test/registry_diagnostics.rs");
 include!("test/metadata_revisions.rs");
+include!("test/auth_matrix.rs");
