@@ -1270,6 +1270,22 @@ mainnet identifier (or the reverse).
 read-only observation of the current ledger; use `network_id()` when a client
 must require an explicit deployment guard.
 
+### Stateful model harness (#405)
+
+`test/state_machine_proptest.rs` runs randomized command sequences (up to 50
+steps, 200 cases) against the registry and a shadow `ModelState`. It covers
+registration, the lifecycle table (list/delist, freeze, dispute, resolve,
+tombstone), and creator transfers. After every step it checks `count`,
+`listed_count`, `creator_listed_count`, `creator_resource_count`, each
+resource's state and owner, and `list_by_tag` membership.
+
+A failing case shrinks to a minimal sequence. Proptest records its seed under
+`contracts/vault-registry/proptest-regressions/`, and every later
+`cargo test -p vault-registry` replays that seed before generating new cases.
+To reproduce a failure, run the test with the same file in place. Commit any
+regression file that a fix produces so the case stays covered. To run more
+cases locally, set `PROPTEST_CASES`.
+
 ### Constants
 
 | Constant                   | Value                        | Description                                                                                                                                  |
