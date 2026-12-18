@@ -439,3 +439,17 @@ The server exposes guided workflows as MCP prompts. Call `prompts/list` to disco
 Arguments are validated strictly. A missing required argument, an unknown argument, a non-decimal `price` or `maxPriceUsdc`, a non-http(s) `externalUrl`, or a malformed `incidentId` returns an error instead of a prompt.
 
 The tool names in every prompt are checked against `mcp/src/tools.ts` by `mcp/src/promptsLibrary.test.ts`, so a renamed or removed tool fails the test suite.
+
+## Resources and subscriptions (`resources/templates/list`, `resources/read`, `resources/subscribe`)
+
+Besides tools, the server exposes vault data as MCP resources:
+
+| URI                           | Contents                                                                             |
+| ----------------------------- | ------------------------------------------------------------------------------------ |
+| `mindvault://resource/{id}`   | Public metadata for one catalog entry (listed as a template).                        |
+| `mindvault://wallet/active`   | Public key and balances of the active wallet. Secret keys are never included.        |
+| `mindvault://receipts/recent` | The 20 most recent local purchase receipts (no profile names or receipt references). |
+| `mindvault://catalog/summary` | Catalog count, verified count, and a sample of ten entries.                          |
+| `mindvault://server/metadata` | Network, registry contract, and tool capability version.                             |
+
+Subscribe to a catalog URI with `resources/subscribe`. The server re-reads it every `MINDVAULT_RESOURCE_WATCH_MS` milliseconds (default 30000, minimum 5000) and sends `notifications/resources/updated` when its title, description, price, verification status, listing, or type changes. `mindvault_subscribe_resource` sends the same notification when it detects a price, verification, or listing change.
