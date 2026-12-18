@@ -16,6 +16,7 @@ mod anchor_status;
 mod attestation_hash;
 mod capability_version;
 mod dispute_escrow;
+mod fee_tiers;
 mod permit;
 mod role_events;
 pub use anchor_status::AnchorStatus;
@@ -185,6 +186,11 @@ pub const METHOD_SCHEMA: &[(&str, &str)] = &[
     ("register_with_permit", "relayer + creator (Ed25519 permit)"),
     ("get_permit_nonce", "—"),
     ("get_payment_hold", "—"),
+    ("set_fee_tiers", "admin"),
+    ("get_fee_tiers", "—"),
+    ("get_creator_settled_volume", "—"),
+    ("get_effective_platform_fee_bps", "—"),
+    ("get_payment_fee_split", "—"),
     ("register_batch", "creator"),
     ("set_price", "creator"),
     ("set_price_many", "creator"),
@@ -431,6 +437,7 @@ pub const ERROR_SCHEMA: &[(u32, &str, &str)] = &[
     (56, "InvalidPermitNonce", "`register_with_permit` nonce does not match the creator's current `get_permit_nonce` value (replay or stale permit)."),
     (57, "PermitSignerMismatch", "`creator_public_key` does not match the Ed25519 key backing the `creator` account address."),
     (58, "EscrowHeld", "`settle_payment` was called while the receipt is under an active dispute hold placed by `open_dispute`. The hold clears when the dispute is resolved in the creator's favour, when a buyer refund is recorded, or when it expires."),
+    (59, "InvalidFeeTiers", "`set_fee_tiers` rejected the table: more than `MAX_FEE_TIERS` (5) entries, a negative or non-ascending `min_volume` (duplicates included), a `fee_bps` that rises between tiers, or a `fee_bps` above `MAX_FEE_BPS` or the base `platform_fee_bps`."),
 ];
 
 /// Canonical list of every event topic this contract emits, paired with a
@@ -448,6 +455,7 @@ pub const EVENT_SCHEMA: &[(&str, &str)] = &[
     ("regpermt", "PermitRegistered { creator, relayer, nonce }"),
     ("escrowhld", "EscrowHeldEvent { payment_id, resource_id, held_until }"),
     ("escrowrel", "EscrowReleasedEvent { payment_id, resource_id, outcome }"),
+    ("setftier", "Vec<FeeTier { min_volume, fee_bps }>"),
     (
         "setprice",
         "PriceUpdated { id, old_price, new_price, updater }",
@@ -1084,6 +1092,16 @@ pub enum AuxKey {
     /// Every receipt id recorded for a resource, in recording order. Lets
     /// `open_dispute` find the payments it must hold. Value type: `Vec<String>`.
     ResourcePayments(String),
+    /// Volume-tier fee schedule, ascending by `min_volume`. Stored in instance
+    /// storage. Absent when no custom tiers are configured. Value type:
+    /// `Vec<fee_tiers::FeeTier>`.
+    FeeTiers,
+    /// Lifetime settled volume for a creator, in USDC base units. Incremented
+    /// by `settle_payment` and `record_bundle_payment`. Value type: `i128`.
+    SettledVolume(Address),
+    /// Fee split snapshotted when a payment is recorded, so later tier or fee
+    /// changes do not affect it. Value type: `FeeSplitPreview`.
+    PaymentFeeSplit(String),
 }
 
 /// Payload of the `regpermt` event emitted by `register_with_permit`. Records
@@ -1519,6 +1537,11 @@ pub enum Error {
     /// hold, so the creator's payout cannot be released until the dispute is
     /// resolved or the hold expires.
     EscrowHeld = 58,
+    /// `set_fee_tiers` rejected the table: more than `MAX_FEE_TIERS` entries,
+    /// a negative or non-ascending `min_volume` (including duplicates), a
+    /// `fee_bps` that rises between tiers, or a `fee_bps` above the global cap
+    /// or the base platform fee.
+    InvalidFeeTiers = 59,
 }
 
 mod admin_nomination_cancel;
@@ -4092,6 +4115,60 @@ impl VaultRegistry {
         env.storage().instance().get(&DataKey::FeeConfig)
     }
 
+    /// Replace the volume-tier fee schedule. Admin only. Pass an empty vector to
+    /// clear the schedule, so every creator pays the base rate again.
+    ///
+    /// Tiers must be strictly ascending by `min_volume`, with non-increasing
+    /// `fee_bps` that never exceeds the base `platform_fee_bps` (see
+    /// `fee_tiers`). Requires `set_fee_config` to have been called first.
+    ///
+    /// Errors: `FeeConfigNotSet`, `InvalidFeeTiers`, `ContractPaused`,
+    /// `AdminNotSet`. Emits `setftier` with the new table.
+    pub fn set_fee_tiers(env: Env, tiers: Vec<fee_tiers::FeeTier>) -> Result<(), Error> {
+        let admin = Self::require_admin(&env)?;
+        admin.require_auth();
+        Self::require_not_paused(&env)?;
+        let config = env
+            .storage()
+            .instance()
+            .get::<DataKey, FeeConfig>(&DataKey::FeeConfig)
+            .ok_or(Error::FeeConfigNotSet)?;
+        fee_tiers::validate(&tiers, config.platform_fee_bps)?;
+        env.storage().instance().set(&AuxKey::FeeTiers, &tiers);
+        Self::bump_instance(&env);
+        env.events().publish((symbol_short!("setftier"),), tiers);
+        Ok(())
+    }
+
+    /// The configured volume-tier schedule, ascending by `min_volume`. Empty
+    /// when no custom tiers are set.
+    pub fn get_fee_tiers(env: Env) -> Vec<fee_tiers::FeeTier> {
+        fee_tiers::tiers(&env)
+    }
+
+    /// Lifetime settled volume for `creator`, in USDC base units. This is the
+    /// value compared against the tier thresholds.
+    pub fn get_creator_settled_volume(env: Env, creator: Address) -> i128 {
+        fee_tiers::settled_volume(&env, &creator)
+    }
+
+    /// Platform fee rate, in basis points, that applies to `creator`'s next
+    /// sale. Equals the base `platform_fee_bps` when no tier applies.
+    pub fn get_effective_platform_fee_bps(env: Env, creator: Address) -> u32 {
+        fee_tiers::effective_platform_bps(&env, &creator)
+    }
+
+    /// Fee split snapshotted when `receipt_id` was recorded, or `None` for an
+    /// unknown receipt.
+    pub fn get_payment_fee_split(
+        env: Env,
+        receipt_id: String,
+    ) -> Option<fee_split_preview::FeeSplitPreview> {
+        env.storage()
+            .persistent()
+            .get(&AuxKey::PaymentFeeSplit(receipt_id))
+    }
+
     /// Update only the fee recipient address without changing fee rates.
     /// Only the admin may call this. Errors `AdminNotSet` if no admin has been
     /// set yet, or `FeeConfigNotSet` if `set_fee_config` has never been called.
@@ -4173,9 +4250,10 @@ impl VaultRegistry {
         amount: i128,
     ) -> Result<FeeSplitPreview, Error> {
         Self::validate_resource_id(&resource_id)?;
-        Self::load(&env, &resource_id)?;
+        let resource = Self::load(&env, &resource_id)?;
         let disabled = Self::royalty_opt_out(&env, &resource_id);
-        fee_split_preview::compute_with_royalty(&env, amount, !disabled)
+        let platform_bps = fee_tiers::effective_platform_bps(&env, &resource.creator);
+        fee_split_preview::compute_for_creator(&env, amount, !disabled, Some(platform_bps))
     }
 
     fn royalty_opt_out(env: &Env, resource_id: &String) -> bool {
@@ -4487,6 +4565,13 @@ impl VaultRegistry {
         receipt.state = PaymentState::Settled;
         env.storage().persistent().set(&receipt_key, &receipt);
         Self::bump_persistent(&env, &receipt_key);
+        if let Some(creator) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Address>(&DataKey::PaymentRecipient(receipt_id.clone()))
+        {
+            fee_tiers::add_settled_volume(&env, &creator, receipt.amount);
+        }
 
         let deadline = env
             .ledger()
@@ -6128,6 +6213,20 @@ impl VaultRegistry {
             recorded_at: env.ledger().sequence(),
             ledger: env.ledger().sequence(),
         };
+
+        // Snapshot the fee split at the creator's current tier, so the fee on
+        // this payment is fixed when it is recorded.
+        let royalty_enabled = !Self::royalty_opt_out(env, &resource_id);
+        let platform_bps = fee_tiers::effective_platform_bps(env, &resource.creator);
+        let split = fee_split_preview::compute_for_creator(
+            env,
+            amount,
+            royalty_enabled,
+            Some(platform_bps),
+        )?;
+        let split_key = AuxKey::PaymentFeeSplit(receipt_id.clone());
+        env.storage().persistent().set(&split_key, &split);
+        Self::bump_persistent(env, &split_key);
 
         env.storage().persistent().set(&receipt_key, &receipt);
         Self::bump_persistent(env, &receipt_key);
