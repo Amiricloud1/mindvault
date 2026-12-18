@@ -77,6 +77,7 @@ import {
   serializeMetricsExport,
   type MetricsExportFormat,
 } from "./metrics.js";
+import { RpcFailover, resolveFailoverConfig } from "./rpcFailover.js";
 import {
   createMockFetch,
   mockEnabledFromEnv,
@@ -348,6 +349,10 @@ const metrics = createMetricsRecorder(
   metricsEnabledFromEnv(process.env),
   resolveToolDurationBudget(process.env),
 );
+
+// Soroban endpoint health (#423). Shared across diagnostics so breaker state and
+// latency samples persist for the life of the server process.
+const rpcFailover = new RpcFailover(resolveFailoverConfig(process.env, SOROBAN_RPC_URL));
 
 initAuditLogging(process.env);
 
@@ -685,13 +690,31 @@ async function registryHealth(): Promise<string> {
 
   deps.push(await checkDependency("MindVault API", `${BASE_URL}/resources`));
   deps.push(await checkDependency("Horizon", `${HORIZON_URL}`));
-  deps.push(
-    await checkDependency("Soroban RPC", SOROBAN_RPC_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getNetwork", params: {} }),
+  // Probe every configured Soroban endpoint (one when no failover list is set).
+  // Each probe feeds the failover breaker and the metrics recorder, so the
+  // health report reflects what the server actually observed (#423).
+  const sorobanEndpoints = rpcFailover.endpoints;
+  const sorobanBody = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getNetwork", params: {} });
+  const sorobanProbes = await Promise.all(
+    sorobanEndpoints.map(async (endpoint) => {
+      const started = Date.now();
+      const status = await checkDependency(
+        sorobanEndpoints.length > 1 ? `Soroban RPC ${endpoint}` : "Soroban RPC",
+        endpoint,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: sorobanBody,
+        },
+      );
+      const elapsed = Date.now() - started;
+      if (status.ok) rpcFailover.recordSuccess(endpoint, elapsed);
+      else rpcFailover.recordFailure(endpoint);
+      metrics.recordRpcAttempt(endpoint, elapsed, status.ok);
+      return status;
     }),
   );
+  deps.push(...sorobanProbes);
 
   if (REGISTRY_CONTRACT_ID) {
     deps.push({
@@ -729,6 +752,16 @@ async function registryHealth(): Promise<string> {
     return `${icon} ${d.name}: ${d.message}`;
   });
   lines.unshift(allOk ? "All dependencies healthy." : "Some dependencies are unhealthy.", "");
+  if (sorobanEndpoints.length > 1) {
+    lines.push("", "Soroban RPC endpoints (failover order):");
+    for (const h of rpcFailover.healthSnapshot()) {
+      const latency = h.ewmaLatencyMs === null ? "n/a" : `${Math.round(h.ewmaLatencyMs)}ms`;
+      lines.push(
+        `  ${h.endpoint}: state=${h.state}, latency(ewma)=${latency}, ` +
+          `errors=${h.failures}/${h.requests}`,
+      );
+    }
+  }
   return lines.join("\n");
 }
 
