@@ -572,6 +572,43 @@ pub struct RegistryInfo {
     pub role_capability_version: u32,
 }
 
+/// Single read-only snapshot of deployment, governance, and catalog state,
+/// returned by [`VaultRegistry::registry_diagnostics`]. Every field is the
+/// same value its dedicated getter returns at the time of the call.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct RegistryDiagnostics {
+    /// `REGISTRY_NAME` (same as `registry_info().name`).
+    pub name: String,
+    /// `CARGO_PKG_VERSION` at build time (same as `registry_info().version`).
+    pub version: String,
+    /// `RESOURCE_SCHEMA_VERSION` (same as `resource_schema_version()`).
+    pub resource_schema_version: u32,
+    /// `ROLE_CAPABILITY_VERSION` (same as `registry_info().role_capability_version`).
+    pub role_capability_version: u32,
+    /// Stored network identifier, or `None` if `initialize_network` has not run
+    /// (same as `network_id()` on success).
+    pub network_id: Option<BytesN<32>>,
+    /// Global pause flag (same as `is_paused()`).
+    pub is_paused: bool,
+    /// Active scheduled pause deadline (same as `pause_until()`).
+    pub pause_until: Option<u64>,
+    /// Payment-scope pause flag (same as `is_payments_paused()`).
+    pub is_payments_paused: bool,
+    /// Registry fee configuration (same as `get_fee_config()`).
+    pub fee_config: Option<FeeConfig>,
+    /// Fee destination configuration (same as `get_fee_destination()`).
+    pub fee_destination: FeeDestinationConfig,
+    /// Pending admin nomination (same as `pending_admin()`).
+    pub pending_admin: Option<Address>,
+    /// Pending admin nomination expiry ledger (same as `pending_admin_expiry()`).
+    pub pending_admin_expiry: Option<u32>,
+    /// Total registered resources (same as `count()`).
+    pub count: u32,
+    /// Resources currently Listed (same as `listed_count()`).
+    pub listed_count: u32,
+}
+
 /// Compact version struct returned by [`VaultRegistry::contract_version`].
 ///
 /// Deployment scripts and upgrade tooling should call `contract_version`
@@ -3218,6 +3255,30 @@ impl VaultRegistry {
             resource_schema_version: RESOURCE_SCHEMA_VERSION,
             network_id: env.ledger().network_id(),
             role_capability_version: ROLE_CAPABILITY_VERSION,
+        }
+    }
+
+    /// Read every deployment and governance value a monitor or preflight tool
+    /// needs in one call: identity, pause states, fee configuration, pending
+    /// admin nomination, and catalog counts. Each field is produced by the same
+    /// getter it mirrors, so the snapshot cannot drift from the individual reads.
+    pub fn registry_diagnostics(env: Env) -> RegistryDiagnostics {
+        let info = Self::registry_info(env.clone());
+        RegistryDiagnostics {
+            name: info.name,
+            version: info.version,
+            resource_schema_version: info.resource_schema_version,
+            role_capability_version: info.role_capability_version,
+            network_id: Self::network_id(env.clone()).ok(),
+            is_paused: Self::is_paused(env.clone()),
+            pause_until: Self::pause_until(env.clone()),
+            is_payments_paused: Self::is_payments_paused(env.clone()),
+            fee_config: Self::get_fee_config(env.clone()),
+            fee_destination: Self::get_fee_destination(env.clone()),
+            pending_admin: Self::pending_admin(env.clone()),
+            pending_admin_expiry: Self::pending_admin_expiry(env.clone()),
+            count: Self::count(env.clone()),
+            listed_count: Self::listed_count(env.clone()),
         }
     }
 
