@@ -15,6 +15,7 @@ extern crate alloc;
 mod anchor_status;
 mod attestation_hash;
 mod capability_version;
+mod dispute_escrow;
 mod permit;
 mod role_events;
 pub use anchor_status::AnchorStatus;
@@ -183,6 +184,7 @@ pub const METHOD_SCHEMA: &[(&str, &str)] = &[
     ("register_with_memo", "creator"),
     ("register_with_permit", "relayer + creator (Ed25519 permit)"),
     ("get_permit_nonce", "—"),
+    ("get_payment_hold", "—"),
     ("register_batch", "creator"),
     ("set_price", "creator"),
     ("set_price_many", "creator"),
@@ -428,6 +430,7 @@ pub const ERROR_SCHEMA: &[(u32, &str, &str)] = &[
     (55, "PermitExpired", "`register_with_permit` was called after the permit's `deadline` (ledger timestamp)."),
     (56, "InvalidPermitNonce", "`register_with_permit` nonce does not match the creator's current `get_permit_nonce` value (replay or stale permit)."),
     (57, "PermitSignerMismatch", "`creator_public_key` does not match the Ed25519 key backing the `creator` account address."),
+    (58, "EscrowHeld", "`settle_payment` was called while the receipt is under an active dispute hold placed by `open_dispute`. The hold clears when the dispute is resolved in the creator's favour, when a buyer refund is recorded, or when it expires."),
 ];
 
 /// Canonical list of every event topic this contract emits, paired with a
@@ -443,6 +446,8 @@ pub const EVENT_SCHEMA: &[(&str, &str)] = &[
     ("register", "Resource"),
     ("regmemo", "memo_hash: BytesN<32>"),
     ("regpermt", "PermitRegistered { creator, relayer, nonce }"),
+    ("escrowhld", "EscrowHeldEvent { payment_id, resource_id, held_until }"),
+    ("escrowrel", "EscrowReleasedEvent { payment_id, resource_id, outcome }"),
     (
         "setprice",
         "PriceUpdated { id, old_price, new_price, updater }",
@@ -1072,6 +1077,13 @@ pub enum AuxKey {
     /// `0` and increases by one on every successful `register_with_permit`.
     /// Value type: `u64`.
     PermitNonce(Address),
+    /// Dispute hold on one `Escrowed` payment, placed by `open_dispute` and
+    /// cleared by `resolve_dispute`, a buyer refund, or expiry. Value type:
+    /// `dispute_escrow::PaymentHold`.
+    PaymentHold(String),
+    /// Every receipt id recorded for a resource, in recording order. Lets
+    /// `open_dispute` find the payments it must hold. Value type: `Vec<String>`.
+    ResourcePayments(String),
 }
 
 /// Payload of the `regpermt` event emitted by `register_with_permit`. Records
@@ -1503,6 +1515,10 @@ pub enum Error {
     /// `creator_public_key` does not match the Ed25519 key that backs the
     /// `creator` account address.
     PermitSignerMismatch = 57,
+    /// `settle_payment` was called while the receipt is under an active dispute
+    /// hold, so the creator's payout cannot be released until the dispute is
+    /// resolved or the hold expires.
+    EscrowHeld = 58,
 }
 
 mod admin_nomination_cancel;
@@ -2594,6 +2610,7 @@ impl VaultRegistry {
         ) {
             return Err(Error::InvalidLifecycleTransition);
         }
+        dispute_escrow::open_holds(&env, &id);
         Self::transition_state(&env, &mut resource, ResourceState::Disputed);
         Ok(())
     }
@@ -2616,6 +2633,15 @@ impl VaultRegistry {
             )
         {
             return Err(Error::InvalidLifecycleTransition);
+        }
+        match state {
+            ResourceState::Listed => dispute_escrow::release_all(
+                &env,
+                &id,
+                dispute_escrow::EscrowOutcome::CreatorReleased,
+            ),
+            ResourceState::Delisted => dispute_escrow::enable_buyer_refunds(&env, &id),
+            _ => {}
         }
         Self::transition_state(&env, &mut resource, state);
         Ok(())
@@ -4456,6 +4482,8 @@ impl VaultRegistry {
             return Err(Error::InvalidPaymentTransition);
         }
 
+        dispute_escrow::require_no_active_hold(&env, &receipt_id)?;
+
         receipt.state = PaymentState::Settled;
         env.storage().persistent().set(&receipt_key, &receipt);
         Self::bump_persistent(&env, &receipt_key);
@@ -4475,6 +4503,14 @@ impl VaultRegistry {
         env.events()
             .publish((symbol_short!("settle"), receipt_id), receipt);
         Ok(())
+    }
+
+    /// Read the dispute hold on a payment receipt, or `None` if it has none.
+    /// An expired hold is still returned until settlement clears it.
+    pub fn get_payment_hold(env: Env, receipt_id: String) -> Option<dispute_escrow::PaymentHold> {
+        env.storage()
+            .persistent()
+            .get(&AuxKey::PaymentHold(receipt_id))
     }
 
     /// Fetch a payment receipt by its `receipt_id`. Errors `NotFound` when no
@@ -5873,7 +5909,11 @@ impl VaultRegistry {
         }
 
         let payment = Self::get_payment(env.clone(), payment_receipt_id.clone())?;
-        if payment.state != PaymentState::Settled {
+        // An escrowed payment is refundable only once a dispute on its resource
+        // has been resolved in the buyer's favour (see `dispute_escrow`).
+        let escrow_refund = payment.state == PaymentState::Escrowed
+            && dispute_escrow::buyer_refund_allowed(env, &payment_receipt_id);
+        if payment.state != PaymentState::Settled && !escrow_refund {
             return Err(Error::InvalidPaymentTransition);
         }
         if recipient != payment.payer {
@@ -5919,6 +5959,10 @@ impl VaultRegistry {
             .checked_add(amount)
             .ok_or(Error::PaymentAmountMismatch)?;
         let remaining_balance = payment.amount.saturating_sub(next_refunded);
+
+        if escrow_refund {
+            dispute_escrow::release_after_refund(env, &payment_receipt_id, &payment.resource_id);
+        }
 
         let refund = RefundReceipt {
             refund_id: refund_id.clone(),
@@ -6114,6 +6158,8 @@ impl VaultRegistry {
         buyer_payments.push_back(receipt_id.clone());
         env.storage().persistent().set(&buyer_key, &buyer_payments);
         Self::bump_persistent(env, &buyer_key);
+
+        dispute_escrow::index_payment(env, &resource_id, &receipt_id);
 
         let buyer_res_key = DataKey::BuyerResourcePayments(payer, resource_id);
         let mut buyer_res_payments: Vec<String> = env
