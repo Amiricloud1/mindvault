@@ -16,6 +16,7 @@ mod anchor_status;
 mod attestation_hash;
 mod capability_version;
 mod dispute_escrow;
+mod bundle;
 mod fee_tiers;
 mod permit;
 mod role_events;
@@ -191,6 +192,13 @@ pub const METHOD_SCHEMA: &[(&str, &str)] = &[
     ("get_creator_settled_volume", "—"),
     ("get_effective_platform_fee_bps", "—"),
     ("get_payment_fee_split", "—"),
+    ("create_bundle", "creator"),
+    ("update_bundle_price", "creator"),
+    ("delist_bundle", "creator"),
+    ("get_bundle", "—"),
+    ("is_bundle_purchasable", "—"),
+    ("record_bundle_payment", "settler + payer"),
+    ("get_bundle_payment", "—"),
     ("register_batch", "creator"),
     ("set_price", "creator"),
     ("set_price_many", "creator"),
@@ -438,6 +446,8 @@ pub const ERROR_SCHEMA: &[(u32, &str, &str)] = &[
     (57, "PermitSignerMismatch", "`creator_public_key` does not match the Ed25519 key backing the `creator` account address."),
     (58, "EscrowHeld", "`settle_payment` was called while the receipt is under an active dispute hold placed by `open_dispute`. The hold clears when the dispute is resolved in the creator's favour, when a buyer refund is recorded, or when it expires."),
     (59, "InvalidFeeTiers", "`set_fee_tiers` rejected the table: more than `MAX_FEE_TIERS` (5) entries, a negative or non-ascending `min_volume` (duplicates included), a `fee_bps` that rises between tiers, or a `fee_bps` above `MAX_FEE_BPS` or the base `platform_fee_bps`."),
+    (60, "InvalidBundle", "`create_bundle` or `update_bundle_price` rejected the bundle: it has no members or more than `MAX_BUNDLE_ITEMS` (10), contains duplicate ids, lists a resource the creator does not own, or lists a resource that is not `Listed`."),
+    (61, "BundleNotPurchasable", "`record_bundle_payment` was called for a bundle that is delisted, or whose member is no longer `Listed` and owned by the bundle's creator (tombstoned, frozen, disputed, delisted, or transferred)."),
 ];
 
 /// Canonical list of every event topic this contract emits, paired with a
@@ -456,6 +466,10 @@ pub const EVENT_SCHEMA: &[(&str, &str)] = &[
     ("escrowhld", "EscrowHeldEvent { payment_id, resource_id, held_until }"),
     ("escrowrel", "EscrowReleasedEvent { payment_id, resource_id, outcome }"),
     ("setftier", "Vec<FeeTier { min_volume, fee_bps }>"),
+    ("bundlecr", "Bundle { bundle_id, creator, resource_ids, price, listed, created_at, updated_at }"),
+    ("bundleupd", "Bundle { bundle_id, creator, resource_ids, price, listed, created_at, updated_at }"),
+    ("bundledl", "Bundle { bundle_id, creator, resource_ids, price, listed, created_at, updated_at }"),
+    ("bundlepay", "BundlePayment { receipt_id, bundle_id, payer, creator, resource_ids, amount, tx_hash, split, recorded_at }"),
     (
         "setprice",
         "PriceUpdated { id, old_price, new_price, updater }",
@@ -1102,6 +1116,14 @@ pub enum AuxKey {
     /// Fee split snapshotted when a payment is recorded, so later tier or fee
     /// changes do not affect it. Value type: `FeeSplitPreview`.
     PaymentFeeSplit(String),
+    /// Last bundle id issued by `create_bundle`. Stored in instance storage.
+    /// Value type: `u64`.
+    BundleCount,
+    /// A creator bundle, keyed by `bundle_id`. Value type: `bundle::Bundle`.
+    Bundle(u64),
+    /// Anchor for a bundle settlement, keyed by its `receipt_id`. Value type:
+    /// `bundle::BundlePayment`.
+    BundlePayment(String),
 }
 
 /// Payload of the `regpermt` event emitted by `register_with_permit`. Records
@@ -1542,6 +1564,14 @@ pub enum Error {
     /// `fee_bps` that rises between tiers, or a `fee_bps` above the global cap
     /// or the base platform fee.
     InvalidFeeTiers = 59,
+    /// A bundle has no members, more than `MAX_BUNDLE_ITEMS`, duplicate
+    /// members, a member that is not the creator's, or a member that is not
+    /// `Listed`.
+    InvalidBundle = 60,
+    /// The bundle is delisted, or a member is no longer `Listed` and owned by
+    /// the bundle's creator (tombstoned, frozen, disputed, delisted, or
+    /// transferred), so it cannot be purchased.
+    BundleNotPurchasable = 61,
 }
 
 mod admin_nomination_cancel;
@@ -4167,6 +4197,95 @@ impl VaultRegistry {
         env.storage()
             .persistent()
             .get(&AuxKey::PaymentFeeSplit(receipt_id))
+    }
+
+    /// Create a bundle of the creator's own listed resources sold at
+    /// `bundle_price` in one atomic settlement. Returns the new `bundle_id`
+    /// (ids start at 1).
+    ///
+    /// `resource_ids` must hold 1 to `MAX_BUNDLE_ITEMS` distinct ids. Every
+    /// member must be owned by `creator` and `Listed`. Errors: `InvalidBundle`,
+    /// `Unauthorized`, `NotFound`, `InvalidPrice`, `PriceExceedsMax`.
+    /// Emits `bundlecr`.
+    pub fn create_bundle(
+        env: Env,
+        creator: Address,
+        resource_ids: Vec<String>,
+        bundle_price: i128,
+    ) -> Result<u64, Error> {
+        creator.require_auth();
+        Self::require_not_paused(&env)?;
+        bundle::create(&env, &creator, resource_ids, bundle_price)
+    }
+
+    /// Change a bundle's price. Only the bundle's creator may call this.
+    /// Emits `bundleupd`.
+    pub fn update_bundle_price(
+        env: Env,
+        creator: Address,
+        bundle_id: u64,
+        price: i128,
+    ) -> Result<(), Error> {
+        creator.require_auth();
+        Self::require_not_paused(&env)?;
+        bundle::update_price(&env, &creator, bundle_id, price)
+    }
+
+    /// Take a bundle off sale. Only the bundle's creator may call this.
+    /// Emits `bundledl`.
+    pub fn delist_bundle(env: Env, creator: Address, bundle_id: u64) -> Result<(), Error> {
+        creator.require_auth();
+        Self::require_not_paused(&env)?;
+        bundle::delist(&env, &creator, bundle_id)
+    }
+
+    /// Read a bundle. Errors `NotFound` for an unknown id.
+    pub fn get_bundle(env: Env, bundle_id: u64) -> Result<bundle::Bundle, Error> {
+        bundle::get(&env, bundle_id)
+    }
+
+    /// Whether a bundle can be bought right now: it is listed, and every member
+    /// is still `Listed` and owned by the bundle's creator.
+    pub fn is_bundle_purchasable(env: Env, bundle_id: u64) -> Result<bool, Error> {
+        let bundle = bundle::get(&env, bundle_id)?;
+        Ok(bundle::is_purchasable(&env, &bundle))
+    }
+
+    /// Record one atomic settlement for a bundle, covering all its members
+    /// with one receipt and one fee split. The settler role is required, like
+    /// `record_payment`. The receipt is settled on recording and counts toward
+    /// the creator's settled volume.
+    ///
+    /// Errors: `NotSettler`, `BundleNotPurchasable`, `PaymentAmountMismatch`,
+    /// `ReceiptAlreadyExists`, `DuplicateTxHash`, `InvalidReceiptId`,
+    /// `InvalidTxHash`, `InvalidPaymentAmount`, or `ContractPaused` (global or
+    /// payment-scope pause). Emits `bundlepay`.
+    pub fn record_bundle_payment(
+        env: Env,
+        settler: Address,
+        receipt_id: String,
+        bundle_id: u64,
+        payer: Address,
+        amount: i128,
+        tx_hash: String,
+    ) -> Result<bundle::BundlePayment, Error> {
+        settler.require_auth();
+        if !Self::is_settler(env.clone(), settler) {
+            return Err(Error::NotSettler);
+        }
+        payer.require_auth();
+        Self::require_not_paused(&env)?;
+        Self::require_not_payments_paused(&env)?;
+        Self::validate_receipt_id(&receipt_id)?;
+        Self::validate_payment_amount(amount)?;
+        Self::validate_tx_hash(&tx_hash)?;
+        bundle::record_payment(&env, receipt_id, bundle_id, payer, amount, tx_hash)
+    }
+
+    /// Read the anchor for a bundle settlement, or `None` for an unknown
+    /// `receipt_id`.
+    pub fn get_bundle_payment(env: Env, receipt_id: String) -> Option<bundle::BundlePayment> {
+        bundle::get_payment(&env, receipt_id)
     }
 
     /// Update only the fee recipient address without changing fee rates.
