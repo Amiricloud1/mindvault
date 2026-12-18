@@ -51,6 +51,10 @@ pub const MAX_TERMS_HASH_LEN: u32 = 64;
 /// Max number of redundant metadata pointers (e.g. IPFS + Arweave + hosted)
 /// a resource may carry via `set_metadata_pointers`.
 pub const MAX_METADATA_POINTERS: u32 = 4;
+
+/// Maximum number of metadata revisions retained per resource. The log is a
+/// bounded ring: once full, appending evicts the oldest revision (#410).
+pub const MAX_METADATA_REVISIONS: u32 = 10;
 /// Domain separator prefixed to every preimage hashed by
 /// `compute_attestation_hash`, so the digest can never collide with a hash
 /// computed for another purpose over the same bytes.
@@ -1037,6 +1041,10 @@ pub enum DataKey {
     /// Redundant metadata pointers set via `set_metadata_pointers`. The
     /// entry at `primary` always mirrors `Resource.metadata`.
     MetadataPointers(String),
+    /// Bounded, oldest-first log of [`MetadataRevision`] entries for a resource
+    /// (at most `MAX_METADATA_REVISIONS`). Written by `update_metadata` and by
+    /// `set_metadata_pointers` when the primary pointer changes.
+    MetadataRevisions(String),
     /// Optional recovery admin set via `bootstrap_dual_admin` or
     /// `set_recovery_admin`; may call `recover_admin` if the admin key is lost.
     RecoveryAdmin,
@@ -1116,6 +1124,22 @@ pub struct RoleChange {
 pub struct MetadataPointers {
     pub pointers: Vec<String>,
     pub primary: u32,
+}
+
+/// One immutable entry in a resource's metadata provenance log (#410). Written
+/// each time the primary metadata pointer changes, so buyers and auditors can
+/// verify earlier content versions on-chain without trusting an indexer.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct MetadataRevision {
+    /// Monotonic per-resource revision number, starting at 1.
+    pub revision: u32,
+    /// `Resource.content_hash` at the time of this revision.
+    pub content_hash: Option<String>,
+    /// SHA-256 digest of the metadata pointer this revision established.
+    pub metadata_uri_hash: BytesN<32>,
+    /// Ledger timestamp (seconds) when this revision was written.
+    pub ledger_ts: u64,
 }
 
 /// Event data emitted when a resource's metadata pointer is updated.
@@ -1802,6 +1826,7 @@ impl VaultRegistry {
         let old_metadata = resource.metadata.clone();
         resource.metadata = metadata.clone();
         Self::save(&env, &mut resource);
+        Self::append_metadata_revision(&env, &id, &resource, &metadata)?;
         // A new primary pointer invalidates any previously published mirrors.
         env.storage()
             .persistent()
@@ -1886,6 +1911,7 @@ impl VaultRegistry {
             let old_metadata = resource.metadata.clone();
             resource.metadata = primary_pointer.clone();
             Self::save(&env, &mut resource);
+            Self::append_metadata_revision(&env, &id, &resource, &primary_pointer)?;
             env.events().publish(
                 (symbol_short!("updmeta"), id.clone()),
                 MetadataUpdateEvent {
@@ -1904,6 +1930,40 @@ impl VaultRegistry {
         Self::bump_persistent(&env, &key);
         env.events().publish((symbol_short!("setptrs"), id), record);
         Ok(())
+    }
+
+    /// Return up to `limit` metadata revisions for `id`, newest first. `limit`
+    /// is capped at `MAX_METADATA_REVISIONS`; the log never holds more. Errors
+    /// `InvalidResourceId` / `NotFound` like `get`, and remains readable while
+    /// the registry is paused.
+    pub fn get_metadata_history(
+        env: Env,
+        id: String,
+        limit: u32,
+    ) -> Result<Vec<MetadataRevision>, Error> {
+        Self::validate_resource_id(&id)?;
+        let _ = Self::load(&env, &id)?;
+        let key = DataKey::MetadataRevisions(id);
+        let log: Vec<MetadataRevision> = match env.storage().persistent().get(&key) {
+            Some(log) => {
+                Self::bump_persistent(&env, &key);
+                log
+            }
+            None => Vec::new(&env),
+        };
+
+        let total = log.len();
+        let take = limit.min(MAX_METADATA_REVISIONS).min(total);
+        let mut out = Vec::new(&env);
+        let mut index = total;
+        let stop = total - take;
+        while index > stop {
+            index -= 1;
+            if let Some(revision) = log.get(index) {
+                out.push_back(revision);
+            }
+        }
+        Ok(out)
     }
 
     /// Return all metadata pointers for a resource together with the preferred
@@ -6349,6 +6409,58 @@ impl VaultRegistry {
         env.storage()
             .persistent()
             .extend_ttl(key, LIFETIME_THRESHOLD, BUMP_AMOUNT);
+    }
+
+    /// Append an immutable revision for the metadata pointer `metadata` that was
+    /// just written to `resource`. Once the log holds `MAX_METADATA_REVISIONS`
+    /// entries, the oldest is evicted (ring-buffer behaviour).
+    fn append_metadata_revision(
+        env: &Env,
+        id: &String,
+        resource: &Resource,
+        metadata: &String,
+    ) -> Result<(), Error> {
+        let key = DataKey::MetadataRevisions(id.clone());
+        let log: Vec<MetadataRevision> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or(Vec::new(env));
+
+        let next_revision = if log.is_empty() {
+            1
+        } else {
+            let last = log
+                .get(log.len() - 1)
+                .ok_or(Error::CountOverflow)?;
+            last.revision
+                .checked_add(1)
+                .ok_or(Error::CountOverflow)?
+        };
+
+        let digest = env
+            .crypto()
+            .sha256(&Bytes::from_slice(env, &Self::string_bytes(metadata)));
+        let entry = MetadataRevision {
+            revision: next_revision,
+            content_hash: resource.content_hash.clone(),
+            metadata_uri_hash: BytesN::from_array(env, &digest.to_array()),
+            ledger_ts: env.ledger().timestamp(),
+        };
+
+        // Keep only the newest `MAX_METADATA_REVISIONS - 1` existing entries so
+        // that appending `entry` leaves the log at the cap.
+        let keep_from = (log.len() + 1).saturating_sub(MAX_METADATA_REVISIONS);
+        let mut bounded: Vec<MetadataRevision> = Vec::new(env);
+        for index in keep_from..log.len() {
+            if let Some(revision) = log.get(index) {
+                bounded.push_back(revision);
+            }
+        }
+        bounded.push_back(entry);
+        env.storage().persistent().set(&key, &bounded);
+        Self::bump_persistent(env, &key);
+        Ok(())
     }
 
     fn bump_instance(env: &Env) {
