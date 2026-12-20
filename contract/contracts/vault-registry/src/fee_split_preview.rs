@@ -2,10 +2,16 @@
 
 use soroban_sdk::{contracttype, Env};
 
-use crate::{
-    DataKey, Error, FeeConfig, FeeDestinationConfig, FEE_BPS_DENOM, MAX_FEE_DESTINATION_BPS,
-    MAX_PRICE,
-};
+use crate::{math, DataKey, Error, FeeConfig, FeeDestinationConfig, MAX_PRICE};
+
+/// `amount * bps / FEE_BPS_DENOM` (floor). Overflow of the intermediate product
+/// is reported as a typed error instead of saturating silently.
+pub(crate) fn bps_of(amount: i128, bps: u32) -> Result<i128, Error> {
+    amount
+        .checked_mul(i128::from(bps))
+        .ok_or(Error::PriceExceedsMax)
+        .map(|product| product / i128::from(FEE_BPS_DENOM))
+}
 
 /// Exact integer fee and creator remainder calculation for a price before
 /// payment recording.
@@ -62,10 +68,9 @@ pub(crate) fn compute_with_royalty(
 
     let (raw_platform_fee, royalty_fee) = match fee_config {
         Some(ref config) => {
-            let pf = amount.saturating_mul(i128::from(config.platform_fee_bps))
-                / i128::from(FEE_BPS_DENOM);
+            let pf = bps_of(amount, config.platform_fee_bps)?;
             let rf = if include_royalty {
-                amount.saturating_mul(i128::from(config.royalty_bps)) / i128::from(FEE_BPS_DENOM)
+                bps_of(amount, config.royalty_bps)?
             } else {
                 0
             };
@@ -75,7 +80,9 @@ pub(crate) fn compute_with_royalty(
     };
 
     let destination_fee = if raw_platform_fee > 0 && dest_config.bps > 0 {
-        raw_platform_fee.saturating_mul(i128::from(dest_config.bps))
+        raw_platform_fee
+            .checked_mul(i128::from(dest_config.bps))
+            .ok_or(Error::TotalFeeTooHigh)?
             / i128::from(MAX_FEE_DESTINATION_BPS)
     } else {
         0i128
@@ -83,7 +90,9 @@ pub(crate) fn compute_with_royalty(
 
     let recipient_fee = if let Some(ref config) = fee_config {
         if config.fee_recipient.is_some() {
-            raw_platform_fee.saturating_sub(destination_fee)
+            raw_platform_fee
+                .checked_sub(destination_fee)
+                .ok_or(Error::TotalFeeTooHigh)?
         } else {
             0i128
         }
@@ -91,18 +100,41 @@ pub(crate) fn compute_with_royalty(
         0i128
     };
 
-    let platform_fee = destination_fee.saturating_add(recipient_fee);
-    let total_fee = platform_fee.saturating_add(royalty_fee);
-    let creator_remainder = amount.saturating_sub(total_fee);
+    let platform_fee = destination_fee
+        .checked_add(recipient_fee)
+        .ok_or(Error::TotalFeeTooHigh)?;
+    let total_fee = platform_fee
+        .checked_add(royalty_fee)
+        .ok_or(Error::TotalFeeTooHigh)?;
+    let creator_remainder = amount
+        .checked_sub(total_fee)
+        .ok_or(Error::TotalFeeTooHigh)?;
+    // No fee config means zero platform and royalty rates, which the shared
+    // formula turns into an all-zero split with the full amount to the creator.
+    let (platform_bps, royalty_bps, has_recipient) = match fee_config {
+        Some(ref config) => (
+            config.platform_fee_bps,
+            if include_royalty { config.royalty_bps } else { 0 },
+            config.fee_recipient.is_some(),
+        ),
+        None => (0, 0, false),
+    };
+    let split = math::fee_split(
+        amount,
+        platform_bps,
+        royalty_bps,
+        dest_config.bps,
+        has_recipient,
+    );
 
     Ok(FeeSplitPreview {
         amount,
-        platform_fee,
-        destination_fee,
-        recipient_fee,
-        royalty_fee,
-        total_fee,
-        creator_remainder,
+        platform_fee: split.platform_fee,
+        destination_fee: split.destination_fee,
+        recipient_fee: split.recipient_fee,
+        royalty_fee: split.royalty_fee,
+        total_fee: split.total_fee,
+        creator_remainder: split.creator_remainder,
     })
 }
 

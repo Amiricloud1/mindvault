@@ -13,12 +13,18 @@
 extern crate alloc;
 
 mod anchor_status;
+mod events;
 mod attestation_hash;
 mod capability_version;
+mod governance;
 mod role_events;
 pub use anchor_status::AnchorStatus;
 pub use attestation_hash::TaggedAttestationHash;
 pub use capability_version::ROLE_CAPABILITY_VERSION;
+pub use governance::{
+    AdminAction, AdminProposal, GovernanceConfig, MAX_GOVERNANCE_SIGNERS,
+    MAX_PROPOSAL_TTL_LEDGERS,
+};
 pub use role_events::RoleRotation;
 
 use soroban_sdk::{
@@ -51,6 +57,10 @@ pub const MAX_TERMS_HASH_LEN: u32 = 64;
 /// Max number of redundant metadata pointers (e.g. IPFS + Arweave + hosted)
 /// a resource may carry via `set_metadata_pointers`.
 pub const MAX_METADATA_POINTERS: u32 = 4;
+
+/// Maximum number of metadata revisions retained per resource. The log is a
+/// bounded ring: once full, appending evicts the oldest revision (#410).
+pub const MAX_METADATA_REVISIONS: u32 = 10;
 /// Domain separator prefixed to every preimage hashed by
 /// `compute_attestation_hash`, so the digest can never collide with a hash
 /// computed for another purpose over the same bytes.
@@ -113,6 +123,11 @@ pub const MAX_BATCH_REGISTER: u32 = 10;
 pub const MAX_BATCH_READ: u32 = 20;
 /// Maximum number of prices that can be updated in one `set_price_many` call.
 pub const MAX_BATCH_PRICE_UPDATES: u32 = 10;
+/// Maximum number of Stellar Asset Contracts on the payment allowlist (#396).
+pub const MAX_SUPPORTED_ASSETS: u32 = 16;
+/// Maximum resource ids per `extend_resources_ttl_many` call, and maximum index
+/// slots per `extend_index_ttl_range` call (#399).
+pub const MAX_TTL_BATCH: u32 = 20;
 /// Maximum number of ids accepted by a single `repair_index_chunk` call, so
 /// each chunked index-repair transaction stays bounded on large registries.
 pub const REPAIR_INDEX_CHUNK_CAP: u32 = 50;
@@ -267,6 +282,14 @@ pub const METHOD_SCHEMA: &[(&str, &str)] = &[
     ("recover_admin", "recovery admin"),
     ("set_paused", "admin"),
     ("set_paused_until", "admin"),
+    ("enable_governance", "admin"),
+    ("governance_config", "—"),
+    ("get_admin_proposal", "—"),
+    ("propose_admin_action", "governance signer"),
+    ("approve_admin_action", "governance signer"),
+    ("revoke_approval", "governance signer"),
+    ("execute_admin_action", "governance signer"),
+    ("upgrade_wasm", "admin"),
     ("is_paused", "—"),
     ("pause_until", "—"),
     ("set_payments_paused", "admin"),
@@ -353,6 +376,22 @@ pub const METHOD_SCHEMA: &[(&str, &str)] = &[
     ("list_by_state", "—"),
     // ── Ownership transfer with terms handoff (#808) ──────────────────────
     ("transfer_ownership_with_terms", "creator"),
+    // ── Multi-asset payment allowlist (#396) ──────────────────────────────
+    ("add_supported_asset", "admin"),
+    ("remove_supported_asset", "admin"),
+    ("list_supported_assets", "—"),
+    ("set_resource_asset", "creator"),
+    ("get_resource_asset", "—"),
+    ("record_payment_with_asset", "settler + payer"),
+    ("buy_lease_with_asset", "holder"),
+    // ── Pull-based claimable balances (#397) ──────────────────────────────
+    ("get_claimable_balance", "—"),
+    ("claim_balance", "recipient"),
+    // ── Batch TTL maintenance for keepers (#399) ──────────────────────────
+    ("registry_ttl_limits", "—"),
+    ("extend_resources_ttl_many", "—"),
+    ("extend_registry_instance_ttl", "—"),
+    ("extend_index_ttl_range", "—"),
 ];
 
 /// Canonical list of every error code this contract can return, paired with
@@ -416,7 +455,27 @@ pub const ERROR_SCHEMA: &[(u32, &str, &str)] = &[
     (51, "InvalidMetadataPointers", "`set_metadata_pointers` received an empty, oversized (> `MAX_METADATA_POINTERS`), or duplicate pointer list, or an out-of-range `primary` index."),
     (52, "AdminAlreadySet", "`bootstrap_dual_admin` was called after an admin was already set."),
     (53, "RecoveryAdminNotSet", "`recover_admin` was called but no recovery admin is configured."),
+    (55, "AssetNotSupported", "A payment or lease named an asset that is not on the allowlist, or `remove_supported_asset` targeted an unlisted asset."),
+    (56, "AssetAlreadySupported", "`add_supported_asset` was called for an asset already on the allowlist."),
+    (57, "AssetListFull", "`add_supported_asset` would exceed `MAX_SUPPORTED_ASSETS`."),
+    (59, "InsufficientClaimable", "`claim_balance` asked for more than the recipient's accrued balance for that asset."),
+    (62, "EmptyTtlBatch", "A TTL batch call was given an empty id list, or `extend_index_ttl_range` was given `limit = 0`."),
+    (63, "InvalidTtlBounds", "TTL bounds are invalid: `threshold > extend_to`, `extend_to` is zero, or `extend_to` exceeds the network maximum TTL."),
+    (61, "ReentrantCall", "A guarded payment, refund, or lease entry point was re-entered while its reentrancy lock was held (`settle_payment`, `record_creator_refund`, `buy_lease`)."),
+    (60, "ArithmeticOverflow", "A checked addition on a claimable balance overflowed `i128`."),
+    (58, "AssetMismatch", "The asset supplied to a payment or lease does not match the resource's configured asset."),
     (54, "InvalidRepairCursor", "`repair_index_chunk` received a cursor past the current `Count`, which would claim index slots the repair never wrote."),
+    (55, "GovernanceNotEnabled", "A governance call was made while M-of-N governance is disabled."),
+    (56, "GovernanceAlreadyEnabled", "`enable_governance` was called while governance is already enabled."),
+    (57, "InvalidGovernanceConfig", "The governance config has a bad threshold, too many or duplicate signers, or an invalid proposal TTL."),
+    (58, "NotGovernanceSigner", "The caller is not a current governance signer."),
+    (59, "ProposalNotFound", "No admin proposal exists with the supplied id."),
+    (60, "ProposalExpired", "The admin proposal reached its expiry ledger before execution."),
+    (61, "ProposalAlreadyExecuted", "The admin proposal was already executed."),
+    (62, "DuplicateApproval", "The signer has already approved this admin proposal."),
+    (63, "ApprovalNotFound", "The signer has no approval on this admin proposal to revoke."),
+    (64, "ThresholdNotMet", "The admin proposal has fewer valid approvals than the governance threshold."),
+    (65, "MultisigRequired", "A gated admin action was called directly while governance is enabled; use `propose_admin_action`."),
 ];
 
 /// Canonical list of every event topic this contract emits, paired with a
@@ -490,6 +549,12 @@ pub const EVENT_SCHEMA: &[(&str, &str)] = &[
     ("addsettlr", "RoleChange { admin, target, granted: true }"),
     ("rmsettlr", "RoleChange { admin, target, granted: false }"),
     ("pause", "(paused: bool, admin: Address)"),
+    ("gcfg", "(action: Symbol, threshold: u32, signers: u32)"),
+    ("gprop", "(proposal_id: u64, proposer: Address)"),
+    ("gappr", "(proposal_id: u64, signer: Address)"),
+    ("grevk", "(proposal_id: u64, signer: Address)"),
+    ("gexec", "(proposal_id: u64, caller: Address)"),
+    ("upgrade", "(admin: Address, wasm_hash: BytesN<32>)"),
     ("pause_until", "(pause_until: u64, admin: Address)"),
     ("paypause", "(paused: bool, admin: Address)"),
     (
@@ -545,6 +610,7 @@ pub const EVENT_SCHEMA: &[(&str, &str)] = &[
         "FeeDestinationUpdated { old_destination, new_destination, ledger }",
     ),
     ("ttlext", "()"),
+    ("claimed", "(Option<Address>, i128, i128): (asset, amount, remaining)"),
     (
         "txfrterms",
         "TransferWithTermsEvent { id, previous_owner, new_owner, terms_hash, attestation_reset }",
@@ -570,6 +636,43 @@ pub struct RegistryInfo {
     /// Role capability version (`ROLE_CAPABILITY_VERSION`): lets clients detect
     /// which role methods and role-event shapes exist before invoking them.
     pub role_capability_version: u32,
+}
+
+/// Single read-only snapshot of deployment, governance, and catalog state,
+/// returned by [`VaultRegistry::registry_diagnostics`]. Every field is the
+/// same value its dedicated getter returns at the time of the call.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct RegistryDiagnostics {
+    /// `REGISTRY_NAME` (same as `registry_info().name`).
+    pub name: String,
+    /// `CARGO_PKG_VERSION` at build time (same as `registry_info().version`).
+    pub version: String,
+    /// `RESOURCE_SCHEMA_VERSION` (same as `resource_schema_version()`).
+    pub resource_schema_version: u32,
+    /// `ROLE_CAPABILITY_VERSION` (same as `registry_info().role_capability_version`).
+    pub role_capability_version: u32,
+    /// Stored network identifier, or `None` if `initialize_network` has not run
+    /// (same as `network_id()` on success).
+    pub network_id: Option<BytesN<32>>,
+    /// Global pause flag (same as `is_paused()`).
+    pub is_paused: bool,
+    /// Active scheduled pause deadline (same as `pause_until()`).
+    pub pause_until: Option<u64>,
+    /// Payment-scope pause flag (same as `is_payments_paused()`).
+    pub is_payments_paused: bool,
+    /// Registry fee configuration (same as `get_fee_config()`).
+    pub fee_config: Option<FeeConfig>,
+    /// Fee destination configuration (same as `get_fee_destination()`).
+    pub fee_destination: FeeDestinationConfig,
+    /// Pending admin nomination (same as `pending_admin()`).
+    pub pending_admin: Option<Address>,
+    /// Pending admin nomination expiry ledger (same as `pending_admin_expiry()`).
+    pub pending_admin_expiry: Option<u32>,
+    /// Total registered resources (same as `count()`).
+    pub count: u32,
+    /// Resources currently Listed (same as `listed_count()`).
+    pub listed_count: u32,
 }
 
 /// Compact version struct returned by [`VaultRegistry::contract_version`].
@@ -1000,6 +1103,10 @@ pub enum DataKey {
     /// Redundant metadata pointers set via `set_metadata_pointers`. The
     /// entry at `primary` always mirrors `Resource.metadata`.
     MetadataPointers(String),
+    /// Bounded, oldest-first log of [`MetadataRevision`] entries for a resource
+    /// (at most `MAX_METADATA_REVISIONS`). Written by `update_metadata` and by
+    /// `set_metadata_pointers` when the primary pointer changes.
+    MetadataRevisions(String),
     /// Optional recovery admin set via `bootstrap_dual_admin` or
     /// `set_recovery_admin`; may call `recover_admin` if the admin key is lost.
     RecoveryAdmin,
@@ -1056,6 +1163,32 @@ pub enum AuxKey {
     /// Cumulative resale royalty capture audit summary for a resource. Value
     /// type: `ResaleRoyaltySummary`.
     ResaleRoyaltySummary(String),
+    /// Migration window state (`MigrationState`). Absent until `begin_migration`.
+    MigrationState,
+    /// Reentrancy lock for guarded payment, refund and lease entry points (#398).
+    /// Lives in temporary storage and exists only for the duration of one call.
+    /// Value type: `bool`.
+    ReentrancyLock,
+}
+
+/// Sibling key enum for the multi-asset payment allowlist (#396). Kept out of
+/// [`DataKey`], which is already at the contract-spec variant limit.
+#[contracttype]
+#[derive(Clone)]
+pub enum AssetKey {
+    /// Admin-managed allowlist of Stellar Asset Contract addresses accepted
+    /// beyond the default USDC. Instance storage. Value type: `Vec<Address>`.
+    SupportedAssets,
+    /// Settlement asset configured for a resource. Absent means default USDC.
+    /// Value type: `Address`.
+    ResourceAsset(String),
+    /// Settlement asset recorded on a payment receipt. Absent means default USDC.
+    /// Value type: `Address`.
+    PaymentAsset(String),
+    /// Pull-claimable settlement balance for `(recipient, asset)`; `None` asset is
+    /// default USDC. Accrued by `settle_payment`, drained by `claim_balance`.
+    /// Value type: `i128` (asset base units).
+    Claimable(Address, Option<Address>),
 }
 
 /// Payload of every role grant/revoke event (`addverif`/`rmverif`,
@@ -1079,6 +1212,22 @@ pub struct RoleChange {
 pub struct MetadataPointers {
     pub pointers: Vec<String>,
     pub primary: u32,
+}
+
+/// One immutable entry in a resource's metadata provenance log (#410). Written
+/// each time the primary metadata pointer changes, so buyers and auditors can
+/// verify earlier content versions on-chain without trusting an indexer.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct MetadataRevision {
+    /// Monotonic per-resource revision number, starting at 1.
+    pub revision: u32,
+    /// `Resource.content_hash` at the time of this revision.
+    pub content_hash: Option<String>,
+    /// SHA-256 digest of the metadata pointer this revision established.
+    pub metadata_uri_hash: BytesN<32>,
+    /// Ledger timestamp (seconds) when this revision was written.
+    pub ledger_ts: u64,
 }
 
 /// Event data emitted when a resource's metadata pointer is updated.
@@ -1467,6 +1616,59 @@ pub enum Error {
     /// A `repair_index_chunk` cursor exceeded the current `Count`, which would
     /// claim index slots the repair never wrote.
     InvalidRepairCursor = 54,
+    /// An import or digest-related call was made before `begin_migration`.
+    MigrationNotActive = 55,
+    /// The migration window is finalized; import entrypoints are permanently closed.
+    MigrationFinalized = 56,
+    /// A migrated record failed schema, revision, listing or tag integrity checks.
+    MigrationIntegrityFailed = 57,
+    /// A payment or lease named an asset that is not on the admin allowlist, or
+    /// `remove_supported_asset` was called for an asset that is not listed.
+    AssetNotSupported = 55,
+    /// `add_supported_asset` was called for an asset already on the allowlist.
+    AssetAlreadySupported = 56,
+    /// `add_supported_asset` would exceed `MAX_SUPPORTED_ASSETS`.
+    AssetListFull = 57,
+    /// The asset supplied to a payment or lease does not match the asset
+    /// configured for the resource (the default USDC path is only valid for
+    /// resources with no configured asset).
+    AssetMismatch = 58,
+    /// `claim_balance` asked for more than the recipient's accrued balance.
+    InsufficientClaimable = 59,
+    /// A checked addition on a claimable balance overflowed `i128`.
+    ArithmeticOverflow = 60,
+    /// A guarded payment, refund, or lease entry point was re-entered while its
+    /// reentrancy lock was held.
+    ReentrantCall = 61,
+    /// A TTL batch call was given an empty id list or a zero-length range.
+    EmptyTtlBatch = 62,
+    /// TTL extension bounds are invalid: `threshold > extend_to`, `extend_to` is
+    /// zero, or `extend_to` exceeds the network's maximum entry TTL.
+    InvalidTtlBounds = 63,
+    /// A governance call was made while multi-signature governance is disabled.
+    GovernanceNotEnabled = 55,
+    /// `enable_governance` was called while governance is already enabled.
+    GovernanceAlreadyEnabled = 56,
+    /// The governance config has a zero or out-of-range threshold, too many or
+    /// duplicate signers, or an invalid proposal TTL.
+    InvalidGovernanceConfig = 57,
+    /// The caller is not a current governance signer.
+    NotGovernanceSigner = 58,
+    /// No proposal exists with the supplied id.
+    ProposalNotFound = 59,
+    /// The proposal reached its expiry ledger before it was executed.
+    ProposalExpired = 60,
+    /// The proposal was already executed.
+    ProposalAlreadyExecuted = 61,
+    /// The signer has already approved this proposal.
+    DuplicateApproval = 62,
+    /// The signer has no approval on this proposal to revoke.
+    ApprovalNotFound = 63,
+    /// The proposal has fewer valid approvals than the governance threshold.
+    ThresholdNotMet = 64,
+    /// A gated admin action was called directly while governance is enabled;
+    /// it must go through `propose_admin_action`.
+    MultisigRequired = 65,
 }
 
 mod admin_nomination_cancel;
@@ -1482,6 +1684,29 @@ pub use resale_royalty::{
 };
 mod role_inventory;
 pub use role_inventory::{RoleKind, RolePage, MAX_ROLE_MEMBERS, ROLE_PAGE_CAP};
+mod math;
+mod migration;
+pub use migration::{MigrationState, MIGRATION_DIGEST_DOMAIN};
+
+/// Per-id outcome of `extend_resources_ttl_many`. `extended` is `false` for ids
+/// with no stored resource and for tombstoned resources, which are skipped.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct TtlExtendResult {
+    pub id: String,
+    pub extended: bool,
+}
+
+/// Network TTL limits a keeper needs to pick valid `threshold` and `extend_to`
+/// values. Returned by `registry_ttl_limits`.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct TtlLimits {
+    /// Maximum TTL in ledgers that any entry may be extended to.
+    pub max_ttl: u32,
+    /// Maximum ids or index slots per TTL batch call (`MAX_TTL_BATCH`).
+    pub max_batch: u32,
+}
 
 #[contract]
 pub struct VaultRegistry;
@@ -1662,7 +1887,7 @@ impl VaultRegistry {
         resource.price = new_price;
         Self::save(&env, &mut resource);
         env.events().publish(
-            (symbol_short!("setprice"),),
+            (crate::events::TOPIC_SETPRICE,),
             PriceUpdated {
                 id,
                 old_price,
@@ -1719,7 +1944,7 @@ impl VaultRegistry {
             resource.price = new_price;
             Self::save(&env, &mut resource);
             env.events().publish(
-                (symbol_short!("setprice"),),
+                (crate::events::TOPIC_SETPRICE,),
                 PriceUpdated {
                     id,
                     old_price,
@@ -1765,12 +1990,13 @@ impl VaultRegistry {
         let old_metadata = resource.metadata.clone();
         resource.metadata = metadata.clone();
         Self::save(&env, &mut resource);
+        Self::append_metadata_revision(&env, &id, &resource, &metadata)?;
         // A new primary pointer invalidates any previously published mirrors.
         env.storage()
             .persistent()
             .remove(&DataKey::MetadataPointers(id.clone()));
         env.events().publish(
-            (symbol_short!("updmeta"), id.clone()),
+            (crate::events::TOPIC_UPDMETA, id.clone()),
             MetadataUpdateEvent {
                 id,
                 old_metadata,
@@ -1795,7 +2021,7 @@ impl VaultRegistry {
         resource.frozen = true;
         resource.metadata_frozen_at = Some(env.ledger().sequence());
         Self::save(&env, &mut resource);
-        env.events().publish((symbol_short!("freeze"), id), ());
+        env.events().publish((crate::events::TOPIC_FREEZE, id), ());
         Ok(())
     }
 
@@ -1849,8 +2075,9 @@ impl VaultRegistry {
             let old_metadata = resource.metadata.clone();
             resource.metadata = primary_pointer.clone();
             Self::save(&env, &mut resource);
+            Self::append_metadata_revision(&env, &id, &resource, &primary_pointer)?;
             env.events().publish(
-                (symbol_short!("updmeta"), id.clone()),
+                (crate::events::TOPIC_UPDMETA, id.clone()),
                 MetadataUpdateEvent {
                     id: id.clone(),
                     old_metadata,
@@ -1865,8 +2092,42 @@ impl VaultRegistry {
         let key = DataKey::MetadataPointers(id.clone());
         env.storage().persistent().set(&key, &record);
         Self::bump_persistent(&env, &key);
-        env.events().publish((symbol_short!("setptrs"), id), record);
+        env.events().publish((crate::events::TOPIC_SETPTRS, id), record);
         Ok(())
+    }
+
+    /// Return up to `limit` metadata revisions for `id`, newest first. `limit`
+    /// is capped at `MAX_METADATA_REVISIONS`; the log never holds more. Errors
+    /// `InvalidResourceId` / `NotFound` like `get`, and remains readable while
+    /// the registry is paused.
+    pub fn get_metadata_history(
+        env: Env,
+        id: String,
+        limit: u32,
+    ) -> Result<Vec<MetadataRevision>, Error> {
+        Self::validate_resource_id(&id)?;
+        let _ = Self::load(&env, &id)?;
+        let key = DataKey::MetadataRevisions(id);
+        let log: Vec<MetadataRevision> = match env.storage().persistent().get(&key) {
+            Some(log) => {
+                Self::bump_persistent(&env, &key);
+                log
+            }
+            None => Vec::new(&env),
+        };
+
+        let total = log.len();
+        let take = limit.min(MAX_METADATA_REVISIONS).min(total);
+        let mut out = Vec::new(&env);
+        let mut index = total;
+        let stop = total - take;
+        while index > stop {
+            index -= 1;
+            if let Some(revision) = log.get(index) {
+                out.push_back(revision);
+            }
+        }
+        Ok(out)
     }
 
     /// Return all metadata pointers for a resource together with the preferred
@@ -1964,7 +2225,7 @@ impl VaultRegistry {
         Self::bump_persistent(&env, &hist_key);
 
         env.events().publish(
-            (symbol_short!("verify"), id),
+            (crate::events::TOPIC_VERIFY, id),
             (old_status, status, stored_attestation_hash),
         );
         Ok(())
@@ -2044,7 +2305,7 @@ impl VaultRegistry {
         Self::bump_persistent(&env, &hist_key);
 
         env.events().publish(
-            (symbol_short!("attrevk"), id),
+            (crate::events::TOPIC_ATTREVK, id),
             (verifier, normalized_reason),
         );
         Ok(())
@@ -2075,7 +2336,8 @@ impl VaultRegistry {
     ) -> String {
         let id_bytes = Self::string_bytes(&id);
         let mut preimage = Bytes::from_slice(&env, ATTESTATION_HASH_DOMAIN.as_bytes());
-        preimage.extend_from_array(&(id_bytes.len() as u32).to_be_bytes());
+        let id_len = u32::try_from(id_bytes.len()).expect("contract id length fits in u32");
+        preimage.extend_from_array(&id_len.to_be_bytes());
         preimage.extend_from_slice(&id_bytes);
         preimage.extend_from_array(&(status as u32).to_be_bytes());
         preimage.append(&document_hash.into());
@@ -2173,7 +2435,7 @@ impl VaultRegistry {
 
         // Emit event with both previous and next tags for indexer reconciliation
         env.events()
-            .publish((symbol_short!("settags"), id), (prev_tags, norm_tags));
+            .publish((crate::events::TOPIC_SETTAGS, id), (prev_tags, norm_tags));
         Ok(())
     }
 
@@ -2199,7 +2461,7 @@ impl VaultRegistry {
         Self::save(&env, &mut resource);
 
         env.events()
-            .publish((symbol_short!("setroyal"), id), (old_recipient, recipient));
+            .publish((crate::events::TOPIC_SETROYAL, id), (old_recipient, recipient));
         Ok(())
     }
 
@@ -2218,7 +2480,7 @@ impl VaultRegistry {
         env.storage().persistent().set(&key, &disabled);
         Self::bump_persistent(&env, &key);
         env.events()
-            .publish((symbol_short!("setroyoff"), id), (old, disabled));
+            .publish((crate::events::TOPIC_SETROYOFF, id), (old, disabled));
         Ok(())
     }
 
@@ -2290,7 +2552,7 @@ impl VaultRegistry {
         }
 
         env.events().publish(
-            (symbol_short!("transfer"), id.clone()),
+            (crate::events::TOPIC_TRANSFER, id.clone()),
             (previous_owner.clone(), new_creator.clone()),
         );
         resale_royalty::on_ownership_transfer(
@@ -2299,7 +2561,7 @@ impl VaultRegistry {
             &previous_owner,
             &new_creator,
             basis_price,
-        );
+        )?;
         Ok(())
     }
 
@@ -2316,7 +2578,7 @@ impl VaultRegistry {
         env.storage().persistent().set(&key, &new_creator);
         Self::bump_persistent(&env, &key);
         env.events().publish(
-            (symbol_short!("propose"), id),
+            (crate::events::TOPIC_PROPOSE, id),
             (resource.creator, new_creator),
         );
         Ok(())
@@ -2349,7 +2611,7 @@ impl VaultRegistry {
         env.storage().persistent().remove(&key);
 
         env.events().publish(
-            (symbol_short!("transfer"), id.clone()),
+            (crate::events::TOPIC_TRANSFER, id.clone()),
             (previous_owner.clone(), pending_owner.clone()),
         );
         resale_royalty::on_ownership_transfer(
@@ -2358,7 +2620,7 @@ impl VaultRegistry {
             &previous_owner,
             &pending_owner,
             basis_price,
-        );
+        )?;
         Ok(())
     }
 
@@ -2396,7 +2658,7 @@ impl VaultRegistry {
 
         env.storage().persistent().remove(&key);
         env.events()
-            .publish((symbol_short!("cancel"), id), resource.creator);
+            .publish((crate::events::TOPIC_CANCEL, id), resource.creator);
         Ok(())
     }
 
@@ -2420,12 +2682,12 @@ impl VaultRegistry {
         if resource.state == next {
             Self::save(&env, &mut resource);
             env.events()
-                .publish((symbol_short!("setlisted"), id), (old_listed, listed));
+                .publish((crate::events::TOPIC_SETLISTED, id), (old_listed, listed));
             return Ok(());
         }
         Self::transition_creator_state(&env, &mut resource, next)?;
         env.events()
-            .publish((symbol_short!("setlisted"), id), (old_listed, listed));
+            .publish((crate::events::TOPIC_SETLISTED, id), (old_listed, listed));
         Ok(())
     }
 
@@ -2464,7 +2726,7 @@ impl VaultRegistry {
         ) {
             return Err(Error::InvalidLifecycleTransition);
         }
-        Self::transition_state(&env, &mut resource, ResourceState::Disputed);
+        Self::apply_lifecycle_transition(&env, &mut resource, ResourceState::Disputed);
         Ok(())
     }
 
@@ -2487,7 +2749,7 @@ impl VaultRegistry {
         {
             return Err(Error::InvalidLifecycleTransition);
         }
-        Self::transition_state(&env, &mut resource, state);
+        Self::apply_lifecycle_transition(&env, &mut resource, state);
         Ok(())
     }
 
@@ -2529,9 +2791,9 @@ impl VaultRegistry {
         if resource.state != ResourceState::Disputed {
             return Err(Error::InvalidLifecycleTransition);
         }
-        Self::transition_state(&env, &mut resource, ResourceState::Delisted);
+        Self::apply_lifecycle_transition(&env, &mut resource, ResourceState::Delisted);
         env.events().publish(
-            (symbol_short!("emdelist"), id.clone()),
+            (crate::events::TOPIC_EMDELIST, id.clone()),
             EmergencyDelistEvent { id, admin, reason },
         );
         Ok(())
@@ -2584,8 +2846,8 @@ impl VaultRegistry {
         if resource.dispute_flag.is_flagged() {
             return Err(Error::InvalidLifecycleTransition);
         }
-        Self::transition_state(&env, &mut resource, ResourceState::Listed);
-        env.events().publish((symbol_short!("reactive"), id), ());
+        Self::apply_lifecycle_transition(&env, &mut resource, ResourceState::Listed);
+        env.events().publish((crate::events::TOPIC_REACTIVE, id), ());
         Ok(())
     }
 
@@ -2619,7 +2881,7 @@ impl VaultRegistry {
         if env.storage().persistent().has(&pending_transfer_key) {
             env.storage().persistent().remove(&pending_transfer_key);
         }
-        Self::transition_state(&env, &mut resource, ResourceState::Tombstoned);
+        Self::apply_lifecycle_transition(&env, &mut resource, ResourceState::Tombstoned);
         Ok(())
     }
 
@@ -3011,7 +3273,7 @@ impl VaultRegistry {
             Self::bump_persistent(&env, &tag_key);
         }
 
-        env.events().publish((symbol_short!("retagidx"),), len);
+        env.events().publish((crate::events::TOPIC_RETAGIDX,), len);
         Ok(())
     }
 
@@ -3193,7 +3455,7 @@ impl VaultRegistry {
             .set(&DataKey::NetworkId, &network_id);
         Self::bump_instance(&env);
         env.events()
-            .publish((symbol_short!("netinit"),), network_id);
+            .publish((crate::events::TOPIC_NETINIT,), network_id);
         Ok(())
     }
 
@@ -3217,6 +3479,30 @@ impl VaultRegistry {
             resource_schema_version: RESOURCE_SCHEMA_VERSION,
             network_id: env.ledger().network_id(),
             role_capability_version: ROLE_CAPABILITY_VERSION,
+        }
+    }
+
+    /// Read every deployment and governance value a monitor or preflight tool
+    /// needs in one call: identity, pause states, fee configuration, pending
+    /// admin nomination, and catalog counts. Each field is produced by the same
+    /// getter it mirrors, so the snapshot cannot drift from the individual reads.
+    pub fn registry_diagnostics(env: Env) -> RegistryDiagnostics {
+        let info = Self::registry_info(env.clone());
+        RegistryDiagnostics {
+            name: info.name,
+            version: info.version,
+            resource_schema_version: info.resource_schema_version,
+            role_capability_version: info.role_capability_version,
+            network_id: Self::network_id(env.clone()).ok(),
+            is_paused: Self::is_paused(env.clone()),
+            pause_until: Self::pause_until(env.clone()),
+            is_payments_paused: Self::is_payments_paused(env.clone()),
+            fee_config: Self::get_fee_config(env.clone()),
+            fee_destination: Self::get_fee_destination(env.clone()),
+            pending_admin: Self::pending_admin(env.clone()),
+            pending_admin_expiry: Self::pending_admin_expiry(env.clone()),
+            count: Self::count(env.clone()),
+            listed_count: Self::listed_count(env.clone()),
         }
     }
 
@@ -3274,7 +3560,7 @@ impl VaultRegistry {
             Self::bump_instance(&env);
             role_events::publish_rotation(
                 &env,
-                symbol_short!("setadmin"),
+                crate::events::TOPIC_SETADMIN,
                 new_admin.clone(),
                 None,
                 Some(new_admin),
@@ -3329,7 +3615,7 @@ impl VaultRegistry {
         Self::bump_instance(&env);
         role_events::publish_rotation(
             &env,
-            symbol_short!("nomadmin"),
+            crate::events::TOPIC_NOMADMIN,
             stored_admin.clone(),
             Some(stored_admin),
             Some(new_admin),
@@ -3392,7 +3678,7 @@ impl VaultRegistry {
         Self::bump_instance(&env);
         role_events::publish_rotation(
             &env,
-            symbol_short!("accadmin"),
+            crate::events::TOPIC_ACCADMIN,
             new_admin.clone(),
             previous_admin,
             Some(new_admin),
@@ -3438,14 +3724,14 @@ impl VaultRegistry {
         Self::bump_instance(&env);
         role_events::publish_rotation(
             &env,
-            symbol_short!("setadmin"),
+            crate::events::TOPIC_SETADMIN,
             admin.clone(),
             None,
             Some(admin),
         );
         role_events::publish_rotation(
             &env,
-            symbol_short!("setrecov"),
+            crate::events::TOPIC_SETRECOV,
             admin_actor,
             None,
             Some(recovery_admin),
@@ -3494,7 +3780,7 @@ impl VaultRegistry {
         Self::bump_instance(&env);
         role_events::publish_rotation(
             &env,
-            symbol_short!("setrecov"),
+            crate::events::TOPIC_SETRECOV,
             admin,
             previous_recovery,
             recovery_admin,
@@ -3529,12 +3815,105 @@ impl VaultRegistry {
         Self::bump_instance(&env);
         role_events::publish_rotation(
             &env,
-            symbol_short!("recover"),
+            crate::events::TOPIC_RECOVER,
             recovery,
             Some(old_admin),
             Some(new_admin),
         );
         Ok(())
+    }
+
+    /// Turn on M-of-N governance (#416). Only the admin may call this, and only
+    /// while governance is disabled. Validates `threshold <= signers.len()`,
+    /// unique signers, and the proposal TTL. Emits `gcfg`.
+    pub fn enable_governance(env: Env, config: GovernanceConfig) -> Result<(), Error> {
+        let admin = Self::require_admin(&env)?;
+        admin.require_auth();
+        governance::enable(&env, config)?;
+        Self::bump_instance(&env);
+        Ok(())
+    }
+
+    /// The active governance configuration, or `None` when governance is
+    /// disabled.
+    pub fn governance_config(env: Env) -> Option<GovernanceConfig> {
+        governance::load_config(&env)
+    }
+
+    /// Look up an admin proposal by id.
+    pub fn get_admin_proposal(env: Env, proposal_id: u64) -> Option<AdminProposal> {
+        governance::get_proposal(&env, proposal_id)
+    }
+
+    /// Open a proposal for `action`. The proposer must be a governance signer
+    /// and their approval is recorded automatically. Returns the proposal id
+    /// and emits `gprop`.
+    pub fn propose_admin_action(
+        env: Env,
+        proposer: Address,
+        action: AdminAction,
+    ) -> Result<u64, Error> {
+        let id = governance::propose(&env, &proposer, action)?;
+        Self::bump_instance(&env);
+        Ok(id)
+    }
+
+    /// Approve an open proposal as a governance signer. Emits `gappr`.
+    pub fn approve_admin_action(env: Env, signer: Address, proposal_id: u64) -> Result<(), Error> {
+        governance::approve(&env, &signer, proposal_id)?;
+        Self::bump_instance(&env);
+        Ok(())
+    }
+
+    /// Withdraw the caller's approval from an open proposal. Emits `grevk`.
+    pub fn revoke_approval(env: Env, signer: Address, proposal_id: u64) -> Result<(), Error> {
+        governance::revoke(&env, &signer, proposal_id)?;
+        Self::bump_instance(&env);
+        Ok(())
+    }
+
+    /// Execute a proposal that has reached the governance threshold. Any
+    /// governance signer may trigger execution. Emits `gexec` and then the
+    /// event of the applied action.
+    pub fn execute_admin_action(env: Env, caller: Address, proposal_id: u64) -> Result<(), Error> {
+        let action = governance::begin_execution(&env, &caller, proposal_id)?;
+        Self::apply_admin_action(env.clone(), action)?;
+        Self::bump_instance(&env);
+        Ok(())
+    }
+
+    /// Replace the contract WASM with `wasm_hash` (#416). Admin-gated; with
+    /// governance enabled it must run through a proposal. Emits `upgrade`.
+    pub fn upgrade_wasm(env: Env, admin: Address, wasm_hash: BytesN<32>) -> Result<(), Error> {
+        Self::require_current_admin(&env, &admin)?;
+        governance::ensure_direct_allowed(&env)?;
+        Self::apply_upgrade_wasm(env, wasm_hash)
+    }
+
+    fn apply_upgrade_wasm(env: Env, wasm_hash: BytesN<32>) -> Result<(), Error> {
+        let admin = Self::require_admin(&env)?;
+        env.deployer()
+            .update_current_contract_wasm(wasm_hash.clone());
+        Self::bump_instance(&env);
+        env.events()
+            .publish((symbol_short!("upgrade"), admin.clone()), (admin, wasm_hash));
+        Ok(())
+    }
+
+    fn apply_admin_action(env: Env, action: AdminAction) -> Result<(), Error> {
+        match action {
+            AdminAction::SetFeeConfig(config) => Self::apply_set_fee_config(env, config),
+            AdminAction::SetFeeRecipient(recipient) => {
+                Self::apply_set_fee_recipient(env, recipient)
+            }
+            AdminAction::SetFeeDestination(config) => {
+                Self::apply_set_fee_destination(env, config)
+            }
+            AdminAction::SetPaused(paused) => Self::apply_set_paused(env, paused),
+            AdminAction::UpgradeWasm(wasm_hash) => Self::apply_upgrade_wasm(env, wasm_hash),
+            AdminAction::ReplaceGovernance(config) => governance::replace(&env, config),
+            AdminAction::DisableGovernance => governance::disable(&env),
+        }
     }
 
     /// Set or clear the emergency pause on all registry mutations.
@@ -3552,11 +3931,17 @@ impl VaultRegistry {
     /// detect rapid pause/unpause cycles.
     pub fn set_paused(env: Env, admin: Address, paused: bool) -> Result<(), Error> {
         Self::require_current_admin(&env, &admin)?;
+        governance::ensure_direct_allowed(&env)?;
+        Self::apply_set_paused(env, paused)
+    }
+
+    fn apply_set_paused(env: Env, paused: bool) -> Result<(), Error> {
+        let admin = Self::require_admin(&env)?;
         env.storage().instance().set(&DataKey::Paused, &paused);
         env.storage().instance().remove(&DataKey::PauseUntil);
         Self::bump_instance(&env);
         env.events()
-            .publish((symbol_short!("pause"), admin.clone()), (paused, admin));
+            .publish((crate::events::TOPIC_PAUSE, admin.clone()), (paused, admin));
         Ok(())
     }
 
@@ -3579,11 +3964,11 @@ impl VaultRegistry {
         }
         Self::bump_instance(&env);
         env.events().publish(
-            (symbol_short!("pause"), admin.clone()),
+            (crate::events::TOPIC_PAUSE, admin.clone()),
             (active, admin.clone()),
         );
         env.events().publish(
-            (Symbol::new(&env, "pause_until"), admin.clone()),
+            (crate::events::topic_pause_until(&env), admin.clone()),
             (pause_until, admin),
         );
         Ok(())
@@ -3634,7 +4019,7 @@ impl VaultRegistry {
             .set(&AuxKey::PaymentsPaused, &paused);
         Self::bump_instance(&env);
         env.events()
-            .publish((symbol_short!("paypause"), admin.clone()), (paused, admin));
+            .publish((crate::events::TOPIC_PAYPAUSE, admin.clone()), (paused, admin));
         Ok(())
     }
 
@@ -3697,7 +4082,7 @@ impl VaultRegistry {
         Self::remove_verifier_internal(&env, &admin, old_verifier.clone());
         Self::add_verifier_internal(&env, &admin, new_verifier.clone());
         env.events().publish(
-            (symbol_short!("verrot"), old_verifier.clone()),
+            (crate::events::TOPIC_VERROT, old_verifier.clone()),
             VerifierRotation {
                 old_verifier,
                 new_verifier,
@@ -3782,7 +4167,7 @@ impl VaultRegistry {
         Self::bump_instance(&env);
 
         env.events()
-            .publish((symbol_short!("reindex"), old_count), len);
+            .publish((crate::events::TOPIC_REINDEX, old_count), len);
         Ok(())
     }
 
@@ -3865,7 +4250,7 @@ impl VaultRegistry {
         Self::bump_instance(&env);
 
         env.events()
-            .publish((symbol_short!("reindex"), old_count), end);
+            .publish((crate::events::TOPIC_REINDEX, old_count), end);
         Ok(end)
     }
 
@@ -3889,6 +4274,11 @@ impl VaultRegistry {
     pub fn set_fee_config(env: Env, config: FeeConfig) -> Result<(), Error> {
         let admin = Self::require_admin(&env)?;
         admin.require_auth();
+        governance::ensure_direct_allowed(&env)?;
+        Self::apply_set_fee_config(env, config)
+    }
+
+    fn apply_set_fee_config(env: Env, config: FeeConfig) -> Result<(), Error> {
         Self::require_not_paused(&env)?;
 
         // Validate individual bounds first so callers get the more specific error
@@ -3921,7 +4311,7 @@ impl VaultRegistry {
         Self::bump_instance(&env);
 
         env.events().publish(
-            (symbol_short!("setfee"),),
+            (crate::events::TOPIC_SETFEE,),
             FeeConfigUpdated {
                 old_config,
                 new_config: config,
@@ -3946,6 +4336,11 @@ impl VaultRegistry {
     pub fn set_fee_recipient(env: Env, recipient: Option<Address>) -> Result<(), Error> {
         let admin = Self::require_admin(&env)?;
         admin.require_auth();
+        governance::ensure_direct_allowed(&env)?;
+        Self::apply_set_fee_recipient(env, recipient)
+    }
+
+    fn apply_set_fee_recipient(env: Env, recipient: Option<Address>) -> Result<(), Error> {
         Self::require_not_paused(&env)?;
 
         // Retrieve existing fee config
@@ -3963,7 +4358,7 @@ impl VaultRegistry {
         Self::bump_instance(&env);
 
         env.events().publish(
-            (symbol_short!("setfee"),),
+            (crate::events::TOPIC_SETFEE,),
             FeeConfigUpdated {
                 old_config,
                 new_config: config,
@@ -3975,6 +4370,11 @@ impl VaultRegistry {
     pub fn set_fee_destination(env: Env, config: FeeDestinationConfig) -> Result<(), Error> {
         let admin = Self::require_admin(&env)?;
         admin.require_auth();
+        governance::ensure_direct_allowed(&env)?;
+        Self::apply_set_fee_destination(env, config)
+    }
+
+    fn apply_set_fee_destination(env: Env, config: FeeDestinationConfig) -> Result<(), Error> {
         Self::require_not_paused(&env)?;
 
         let fee_config = env
@@ -3990,7 +4390,7 @@ impl VaultRegistry {
             .set(&DataKey::FeeDestination, &config);
         Self::bump_instance(&env);
         env.events().publish(
-            (symbol_short!("setdest"),),
+            (crate::events::TOPIC_SETDEST,),
             FeeDestinationUpdated {
                 old_destination,
                 new_destination: config,
@@ -4088,7 +4488,7 @@ impl VaultRegistry {
         env.storage().persistent().set(&key, &terms_hash);
         Self::bump_persistent(&env, &key);
         env.events()
-            .publish((symbol_short!("setterms"), creator), terms_hash);
+            .publish((crate::events::TOPIC_SETTERMS, creator), terms_hash);
         Ok(())
     }
 
@@ -4113,7 +4513,7 @@ impl VaultRegistry {
         env.storage().persistent().set(&key, &terms_hash);
         Self::bump_persistent(&env, &key);
         env.events()
-            .publish((symbol_short!("setregt"),), terms_hash);
+            .publish((crate::events::TOPIC_SETREGT,), terms_hash);
         Ok(())
     }
 
@@ -4131,7 +4531,7 @@ impl VaultRegistry {
             .set(&DataKey::Settler(settler.clone()), &true);
         Self::bump_instance(&env);
         env.events().publish(
-            (symbol_short!("addsettlr"), settler.clone()),
+            (crate::events::TOPIC_ADDSETTLR, settler.clone()),
             RoleChange {
                 admin: admin,
                 target: settler,
@@ -4151,7 +4551,7 @@ impl VaultRegistry {
             .set(&DataKey::Settler(settler.clone()), &false);
         Self::bump_instance(&env);
         env.events().publish(
-            (symbol_short!("rmsettlr"), settler.clone()),
+            (crate::events::TOPIC_RMSETTLR, settler.clone()),
             RoleChange {
                 admin: admin,
                 target: settler,
@@ -4167,6 +4567,53 @@ impl VaultRegistry {
             .instance()
             .get(&DataKey::Settler(address))
             .unwrap_or(false)
+    }
+
+    // ─── Verifiable full-state migration (#413) ───────────────────────────────
+
+    /// Open the admin-only migration import window. Idempotent while the window
+    /// is open; refused with `MigrationFinalized` once finalized.
+    pub fn begin_migration(env: Env, admin: Address) -> Result<(), Error> {
+        Self::require_current_admin(&env, &admin)?;
+        migration::begin(&env, &admin)
+    }
+
+    /// Import one full `Resource` record during an open migration window.
+    /// Records must arrive in source catalog order so destination catalog
+    /// indexes match the source. Fails with `MigrationNotActive` before
+    /// `begin_migration`, `MigrationFinalized` after `finalize_migration`, and
+    /// `MigrationIntegrityFailed` for inconsistent records.
+    pub fn import_migrated_resource(
+        env: Env,
+        admin: Address,
+        resource: Resource,
+    ) -> Result<(), Error> {
+        Self::require_current_admin(&env, &admin)?;
+        migration::import(&env, resource)
+    }
+
+    /// Permanently close the migration import window. Irreversible.
+    pub fn finalize_migration(env: Env, admin: Address) -> Result<(), Error> {
+        Self::require_current_admin(&env, &admin)?;
+        migration::finalize(&env, &admin)
+    }
+
+    /// The current migration state, or `None` if no migration has begun.
+    pub fn migration_state(env: Env) -> Option<MigrationState> {
+        migration::read_state(&env)
+    }
+
+    /// Deterministic SHA-256 chain digest over the catalog page starting at
+    /// `start_id` with at most `limit` entries (capped at `LIST_PAGE_CAP`).
+    /// Returns `(digest, next_start_id)`; `next_start_id` is `None` on the last
+    /// page. Compare source and destination digests page by page to verify a
+    /// migration.
+    pub fn export_state_digest_page(
+        env: Env,
+        start_id: u32,
+        limit: u32,
+    ) -> Result<(BytesN<32>, Option<u32>), Error> {
+        migration::export_page(&env, start_id, limit)
     }
 
     // ─── Escrow-ready payment state ───────────────────────────────────────────
@@ -4186,7 +4633,7 @@ impl VaultRegistry {
             .set(&DataKey::RefundWindow, &window_ledgers);
         Self::bump_instance(&env);
         env.events().publish(
-            (symbol_short!("refwin"), admin),
+            (crate::events::TOPIC_REFWIN, admin),
             (old_window, window_ledgers),
         );
         Ok(())
@@ -4240,6 +4687,7 @@ impl VaultRegistry {
             amount,
             &tx_hash,
         )?;
+        Self::check_asset_for_resource(&env, &resource_id, &None)?;
         Self::write_payment(&env, receipt_id, resource_id, payer, amount, tx_hash)?;
         Ok(())
     }
@@ -4306,6 +4754,14 @@ impl VaultRegistry {
     /// (with `state: Settled`) so off-chain indexers can confirm settlement
     /// without reading contract storage.
     pub fn settle_payment(env: Env, settler: Address, receipt_id: String) -> Result<(), Error> {
+        Self::enter_guard(&env)?;
+        let result = Self::settle_payment_body(env.clone(), settler, receipt_id);
+        Self::exit_guard(&env);
+        result
+    }
+
+    /// Body of `settle_payment`, run under the reentrancy guard (#398).
+    fn settle_payment_body(env: Env, settler: Address, receipt_id: String) -> Result<(), Error> {
         settler.require_auth();
         if !Self::is_settler(env.clone(), settler) {
             return Err(Error::NotSettler);
@@ -4342,8 +4798,9 @@ impl VaultRegistry {
             Self::bump_persistent(&env, &recipient_key);
         }
 
+        Self::credit_settlement_balances(&env, &receipt_id, &receipt.resource_id, receipt.amount)?;
         env.events()
-            .publish((symbol_short!("settle"), receipt_id), receipt);
+            .publish((crate::events::TOPIC_SETTLE, receipt_id), receipt);
         Ok(())
     }
 
@@ -4458,6 +4915,30 @@ impl VaultRegistry {
         amount: i128,
         tx_hash: String,
     ) -> Result<(), Error> {
+        Self::enter_guard(&env)?;
+        let result = Self::record_creator_refund_body(
+            env.clone(),
+            creator,
+            refund_id,
+            payment_receipt_id,
+            recipient,
+            amount,
+            tx_hash,
+        );
+        Self::exit_guard(&env);
+        result
+    }
+
+    /// Body of `record_creator_refund`, run under the reentrancy guard (#398).
+    fn record_creator_refund_body(
+        env: Env,
+        creator: Address,
+        refund_id: String,
+        payment_receipt_id: String,
+        recipient: Address,
+        amount: i128,
+        tx_hash: String,
+    ) -> Result<(), Error> {
         creator.require_auth();
         Self::record_refund(
             &env,
@@ -4527,7 +5008,7 @@ impl VaultRegistry {
         if env.storage().persistent().has(&key) {
             Self::bump_persistent(&env, &key);
         }
-        Ok(payment.amount.saturating_sub(refunded))
+        Ok(math::remaining_refundable(payment.amount, refunded))
     }
 
     /// Exclusive ledger deadline for creator refunds of a settled payment.
@@ -4652,7 +5133,7 @@ impl VaultRegistry {
             if attempts.attempts >= MAX_ANCHOR_ATTEMPTS {
                 // Emitted once per pair, on the attempt that reaches the cap.
                 env.events()
-                    .publish((symbol_short!("anchrxhst"), resource_id, buyer), attempts);
+                    .publish((crate::events::TOPIC_ANCHRXHST, resource_id, buyer), attempts);
             }
             return Ok(false);
         }
@@ -4973,7 +5454,7 @@ impl VaultRegistry {
             .set(&DataKey::Moderator(moderator.clone()), &true);
         Self::bump_instance(&env);
         env.events().publish(
-            (symbol_short!("addmod"), moderator.clone()),
+            (crate::events::TOPIC_ADDMOD, moderator.clone()),
             RoleChange {
                 admin: admin,
                 target: moderator,
@@ -4993,7 +5474,7 @@ impl VaultRegistry {
             .set(&DataKey::Moderator(moderator.clone()), &false);
         Self::bump_instance(&env);
         env.events().publish(
-            (symbol_short!("rmmod"), moderator.clone()),
+            (crate::events::TOPIC_RMMOD, moderator.clone()),
             RoleChange {
                 admin: admin,
                 target: moderator,
@@ -5044,7 +5525,7 @@ impl VaultRegistry {
         Self::save(&env, &mut resource);
         Self::record_flag_moderator(&env, &id, &moderator);
         env.events().publish(
-            (symbol_short!("flag"), id.clone()),
+            (crate::events::TOPIC_FLAG, id.clone()),
             FlagEvent {
                 id,
                 moderator,
@@ -5078,7 +5559,7 @@ impl VaultRegistry {
         Self::save(&env, &mut resource);
         Self::record_flag_moderator(&env, &id, &moderator);
         env.events()
-            .publish((symbol_short!("unflag"), id.clone()), id);
+            .publish((crate::events::TOPIC_UNFLAG, id.clone()), id);
         Ok(())
     }
 
@@ -5133,7 +5614,7 @@ impl VaultRegistry {
         Self::record_flag_moderator(&env, &id, &moderator);
 
         env.events()
-            .publish((symbol_short!("flagrsn"), id), (moderator, reason_hash));
+            .publish((crate::events::TOPIC_FLAGRSN, id), (moderator, reason_hash));
         Ok(())
     }
 
@@ -5192,6 +5673,21 @@ impl VaultRegistry {
     /// or unexpired active lease on the resource (`LeaseAlreadyActive`); an
     /// expired or revoked lease is replaced. Emits `lease`.
     pub fn buy_lease(
+        env: Env,
+        holder: Address,
+        resource_id: String,
+        tier: LeaseTier,
+        amount: i128,
+        tx_hash: String,
+    ) -> Result<Lease, Error> {
+        Self::enter_guard(&env)?;
+        let result = Self::buy_lease_body(env.clone(), holder, resource_id, tier, amount, tx_hash);
+        Self::exit_guard(&env);
+        result
+    }
+
+    /// Body of `buy_lease`, run under the reentrancy guard (#398).
+    fn buy_lease_body(
         env: Env,
         holder: Address,
         resource_id: String,
@@ -5267,7 +5763,7 @@ impl VaultRegistry {
         env.storage().persistent().set(&key, &lease);
         Self::bump_persistent(&env, &key);
         env.events()
-            .publish((symbol_short!("leasernw"), resource_id), lease.clone());
+            .publish((crate::events::TOPIC_LEASERNW, resource_id), lease.clone());
         Ok(lease)
     }
 
@@ -5330,7 +5826,7 @@ impl VaultRegistry {
         env.storage().persistent().set(&key, &lease);
         Self::bump_persistent(&env, &key);
         env.events()
-            .publish((symbol_short!("leasesetl"), resource_id), lease.clone());
+            .publish((crate::events::TOPIC_LEASESETL, resource_id), lease.clone());
         Ok(lease)
     }
 
@@ -5359,7 +5855,7 @@ impl VaultRegistry {
         env.storage().persistent().set(&key, &lease);
         Self::bump_persistent(&env, &key);
         env.events()
-            .publish((symbol_short!("leaserevk"), resource_id), lease.clone());
+            .publish((crate::events::TOPIC_LEASEREVK, resource_id), lease.clone());
         Ok(lease)
     }
 
@@ -5459,7 +5955,329 @@ impl VaultRegistry {
             Self::bump_persistent(&env, &pointers_key);
         }
         env.events()
-            .publish((symbol_short!("ttlext"), resource_id), ());
+            .publish((crate::events::TOPIC_TTLEXT, resource_id), ());
+        Ok(())
+    }
+
+    // ── Issue #396: multi-asset payment allowlist ─────────────────────────
+
+    /// Add a Stellar Asset Contract to the payment allowlist. Admin only.
+    ///
+    /// Errors `AssetAlreadySupported` for duplicates and `AssetListFull` once
+    /// [`MAX_SUPPORTED_ASSETS`] entries are stored. Existing resources are not
+    /// touched.
+    pub fn add_supported_asset(env: Env, admin: Address, asset: Address) -> Result<(), Error> {
+        Self::require_current_admin(&env, &admin)?;
+        admin.require_auth();
+        let mut assets = Self::load_supported_assets(&env);
+        if Self::asset_in(&assets, &asset) {
+            return Err(Error::AssetAlreadySupported);
+        }
+        if assets.len() >= MAX_SUPPORTED_ASSETS {
+            return Err(Error::AssetListFull);
+        }
+        assets.push_back(asset);
+        env.storage()
+            .instance()
+            .set(&AssetKey::SupportedAssets, &assets);
+        Self::bump_instance(&env);
+        Ok(())
+    }
+
+    /// Remove an asset from the payment allowlist. Admin only; errors
+    /// `AssetNotSupported` if it is not listed.
+    ///
+    /// Resources configured for the removed asset keep that setting, but
+    /// `record_payment_with_asset` and `buy_lease_with_asset` reject it until it
+    /// is re-added. Removal stops new payments without rewriting history.
+    pub fn remove_supported_asset(env: Env, admin: Address, asset: Address) -> Result<(), Error> {
+        Self::require_current_admin(&env, &admin)?;
+        admin.require_auth();
+        let assets = Self::load_supported_assets(&env);
+        let mut kept: Vec<Address> = Vec::new(&env);
+        let mut found = false;
+        for listed in assets.iter() {
+            if listed == asset {
+                found = true;
+            } else {
+                kept.push_back(listed);
+            }
+        }
+        if !found {
+            return Err(Error::AssetNotSupported);
+        }
+        env.storage()
+            .instance()
+            .set(&AssetKey::SupportedAssets, &kept);
+        Self::bump_instance(&env);
+        Ok(())
+    }
+
+    /// Return the payment allowlist in insertion order. The default USDC path
+    /// (`asset = None` on payment and lease calls) is not listed here.
+    pub fn list_supported_assets(env: Env) -> Vec<Address> {
+        Self::load_supported_assets(&env)
+    }
+
+    /// Configure the settlement asset for a resource. Creator only.
+    ///
+    /// `Some(asset)` must be on the allowlist (`AssetNotSupported` otherwise).
+    /// `None` restores the default USDC. Tombstoned resources are immutable.
+    pub fn set_resource_asset(
+        env: Env,
+        creator: Address,
+        resource_id: String,
+        asset: Option<Address>,
+    ) -> Result<(), Error> {
+        Self::validate_resource_id(&resource_id)?;
+        creator.require_auth();
+        let resource = Self::load(&env, &resource_id)?;
+        if resource.creator != creator {
+            return Err(Error::Unauthorized);
+        }
+        if resource.state == ResourceState::Tombstoned {
+            return Err(Error::ResourceNotMutable);
+        }
+        let key = AssetKey::ResourceAsset(resource_id);
+        match asset {
+            Some(configured) => {
+                if !Self::asset_in(&Self::load_supported_assets(&env), &configured) {
+                    return Err(Error::AssetNotSupported);
+                }
+                env.storage().persistent().set(&key, &configured);
+                Self::bump_persistent(&env, &key);
+            }
+            None => env.storage().persistent().remove(&key),
+        }
+        Ok(())
+    }
+
+    /// Read a resource's configured settlement asset. `None` means default USDC,
+    /// which is also what every resource registered before #396 reports.
+    pub fn get_resource_asset(env: Env, resource_id: String) -> Result<Option<Address>, Error> {
+        Self::validate_resource_id(&resource_id)?;
+        Self::load(&env, &resource_id)?;
+        Ok(Self::configured_asset(&env, &resource_id))
+    }
+
+    /// `record_payment` with an explicit settlement asset.
+    ///
+    /// Validates auth, pause state, amount and the asset (allowlisted and equal
+    /// to the resource's configured asset) before any state is written. `None`
+    /// means default USDC and requires the resource to have no configured asset.
+    /// The asset is stored on the receipt when provided.
+    pub fn record_payment_with_asset(
+        env: Env,
+        settler: Address,
+        receipt_id: String,
+        resource_id: String,
+        payer: Address,
+        amount: i128,
+        tx_hash: String,
+        asset: Option<Address>,
+    ) -> Result<(), Error> {
+        Self::check_payment_args(
+            &env,
+            &settler,
+            &receipt_id,
+            &resource_id,
+            &payer,
+            amount,
+            &tx_hash,
+        )?;
+        Self::check_asset_for_resource(&env, &resource_id, &asset)?;
+        let asset_key = AssetKey::PaymentAsset(receipt_id.clone());
+        Self::write_payment(&env, receipt_id, resource_id, payer, amount, tx_hash)?;
+        if let Some(recorded) = asset {
+            env.storage().persistent().set(&asset_key, &recorded);
+            Self::bump_persistent(&env, &asset_key);
+        }
+        Ok(())
+    }
+
+    /// `buy_lease` with an explicit settlement asset. The asset is validated
+    /// with the same rules as `record_payment_with_asset` before the lease is
+    /// written. Lease records do not persist the asset; the lease amount is
+    /// checked against the resource's tier price as before.
+    pub fn buy_lease_with_asset(
+        env: Env,
+        holder: Address,
+        resource_id: String,
+        tier: LeaseTier,
+        amount: i128,
+        tx_hash: String,
+        asset: Option<Address>,
+    ) -> Result<Lease, Error> {
+        Self::check_asset_for_resource(&env, &resource_id, &asset)?;
+        Self::buy_lease(env, holder, resource_id, tier, amount, tx_hash)
+    }
+
+    // ── Issue #397: pull-based claimable balances ─────────────────────────
+
+    /// Return the claimable balance for `(recipient, asset)`. `asset = None` is
+    /// default USDC. Returns `0` when nothing has accrued. Bumps the entry on read.
+    pub fn get_claimable_balance(env: Env, recipient: Address, asset: Option<Address>) -> i128 {
+        let key = AssetKey::Claimable(recipient, asset);
+        match env.storage().persistent().get::<AssetKey, i128>(&key) {
+            Some(balance) => {
+                Self::bump_persistent(&env, &key);
+                balance
+            }
+            None => 0,
+        }
+    }
+
+    /// Debit `amount` from the caller's claimable balance for `asset` and
+    /// return the remaining balance. Requires the recipient's auth.
+    ///
+    /// Errors `InvalidPaymentAmount` for `amount <= 0` and
+    /// `InsufficientClaimable` when `amount` exceeds the balance. The debit is
+    /// written before the `claimed` event, and Soroban reverts the whole call if
+    /// it fails. This only debits the ledger: the registry holds no funds, so
+    /// the payout itself is made by the settlement system.
+    pub fn claim_balance(
+        env: Env,
+        recipient: Address,
+        asset: Option<Address>,
+        amount: i128,
+    ) -> Result<i128, Error> {
+        recipient.require_auth();
+        if amount <= 0 {
+            return Err(Error::InvalidPaymentAmount);
+        }
+        let key = AssetKey::Claimable(recipient.clone(), asset.clone());
+        let balance: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        if amount > balance {
+            return Err(Error::InsufficientClaimable);
+        }
+        let remaining = balance - amount;
+        if remaining == 0 {
+            env.storage().persistent().remove(&key);
+        } else {
+            env.storage().persistent().set(&key, &remaining);
+            Self::bump_persistent(&env, &key);
+        }
+        env.events().publish(
+            (symbol_short!("claimed"), recipient),
+            (asset, amount, remaining),
+        );
+        Ok(remaining)
+    }
+
+    // ── Issue #399: batch TTL maintenance for keepers ─────────────────────
+
+    /// Read the network's entry TTL ceiling and the registry batch cap, so a
+    /// keeper can choose valid `threshold` and `extend_to` values.
+    pub fn registry_ttl_limits(env: Env) -> TtlLimits {
+        TtlLimits {
+            max_ttl: env.storage().max_ttl(),
+            max_batch: MAX_TTL_BATCH,
+        }
+    }
+
+    /// Extend the persistent TTL of up to `MAX_TTL_BATCH` resources in one
+    /// call, with the resources' metadata pointers. Permissionless: any keeper
+    /// may call it.
+    ///
+    /// Returns one [`TtlExtendResult`] per input id, in input order. Ids with no
+    /// stored resource and tombstoned resources are reported `extended = false`
+    /// and skipped, without failing the batch.
+    ///
+    /// Errors: `EmptyTtlBatch` for an empty list, `BatchTooLarge` above the cap,
+    /// and `InvalidTtlBounds` for bad bounds (see `validate_ttl_bounds`).
+    pub fn extend_resources_ttl_many(
+        env: Env,
+        ids: Vec<String>,
+        threshold: u32,
+        extend_to: u32,
+    ) -> Result<Vec<TtlExtendResult>, Error> {
+        if ids.is_empty() {
+            return Err(Error::EmptyTtlBatch);
+        }
+        if ids.len() > MAX_TTL_BATCH {
+            return Err(Error::BatchTooLarge);
+        }
+        Self::validate_ttl_bounds(&env, threshold, extend_to)?;
+
+        let mut results: Vec<TtlExtendResult> = Vec::new(&env);
+        for id in ids.iter() {
+            let key = DataKey::Resource(id.clone());
+            let extended = match env.storage().persistent().get::<DataKey, Resource>(&key) {
+                Some(resource) if resource.state != ResourceState::Tombstoned => {
+                    env.storage()
+                        .persistent()
+                        .extend_ttl(&key, threshold, extend_to);
+                    let pointers_key = DataKey::MetadataPointers(id.clone());
+                    if env.storage().persistent().has(&pointers_key) {
+                        env.storage()
+                            .persistent()
+                            .extend_ttl(&pointers_key, threshold, extend_to);
+                    }
+                    true
+                }
+                _ => false,
+            };
+            results.push_back(TtlExtendResult { id, extended });
+        }
+        Ok(results)
+    }
+
+    /// Extend the instance storage TTL, which holds the registry's global
+    /// counters (`Count`, `ListedCount`) and configuration. Permissionless.
+    /// Validates bounds with `validate_ttl_bounds` and extends nothing otherwise.
+    pub fn extend_registry_instance_ttl(
+        env: Env,
+        threshold: u32,
+        extend_to: u32,
+    ) -> Result<(), Error> {
+        Self::validate_ttl_bounds(&env, threshold, extend_to)?;
+        env.storage().instance().extend_ttl(threshold, extend_to);
+        Ok(())
+    }
+
+    /// Extend the persistent TTL of the global resource index slots
+    /// `start .. start + limit` (clamped to `Count`). Permissionless. Returns
+    /// how many slots were extended, so a keeper can page through the whole
+    /// index with bounded calls.
+    ///
+    /// Errors: `EmptyTtlBatch` if `limit` is zero, `BatchTooLarge` if `limit`
+    /// exceeds `MAX_TTL_BATCH`, and `InvalidTtlBounds` for bad bounds.
+    pub fn extend_index_ttl_range(
+        env: Env,
+        start: u32,
+        limit: u32,
+        threshold: u32,
+        extend_to: u32,
+    ) -> Result<u32, Error> {
+        if limit == 0 {
+            return Err(Error::EmptyTtlBatch);
+        }
+        if limit > MAX_TTL_BATCH {
+            return Err(Error::BatchTooLarge);
+        }
+        Self::validate_ttl_bounds(&env, threshold, extend_to)?;
+
+        let count: u32 = env.storage().instance().get(&DataKey::Count).unwrap_or(0);
+        let end = start.saturating_add(limit).min(count);
+        let mut extended: u32 = 0;
+        for i in start..end {
+            let key = DataKey::Index(i);
+            if env.storage().persistent().has(&key) {
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&key, threshold, extend_to);
+                extended += 1;
+            }
+        }
+        Ok(extended)
+    }
+
+    /// Shared bound check for every TTL extension: `0 < extend_to`,
+    /// `threshold <= extend_to`, and `extend_to <= max_ttl`.
+    fn validate_ttl_bounds(env: &Env, threshold: u32, extend_to: u32) -> Result<(), Error> {
+        if extend_to == 0 || threshold > extend_to || extend_to > env.storage().max_ttl() {
+            return Err(Error::InvalidTtlBounds);
+        }
         Ok(())
     }
 
@@ -5640,7 +6458,7 @@ impl VaultRegistry {
             env.storage().persistent().set(&terms_key, hash);
             Self::bump_persistent(&env, &terms_key);
             env.events().publish(
-                (symbol_short!("setterms"), new_creator.clone()),
+                (crate::events::TOPIC_SETTERMS, new_creator.clone()),
                 hash.clone(),
             );
             Some(hash.clone())
@@ -5658,7 +6476,7 @@ impl VaultRegistry {
 
         // Emit the basic transfer event for callers that only track ownership.
         env.events().publish(
-            (symbol_short!("transfer"), id.clone()),
+            (crate::events::TOPIC_TRANSFER, id.clone()),
             (previous_owner.clone(), new_creator.clone()),
         );
 
@@ -5668,11 +6486,11 @@ impl VaultRegistry {
             &previous_owner,
             &new_creator,
             basis_price,
-        );
+        )?;
 
         // Emit the terms-aware event for callers that need the full context.
         env.events().publish(
-            (Symbol::new(&env, "txfrterms"), id.clone()),
+            (crate::events::TOPIC_TXFRTERMS, id.clone()),
             TransferWithTermsEvent {
                 id,
                 previous_owner,
@@ -5813,7 +6631,7 @@ impl VaultRegistry {
         Self::bump_persistent(env, &refund_tx_key);
 
         env.events()
-            .publish((symbol_short!("refund"), refund_id), refund);
+            .publish((crate::events::TOPIC_REFUND, refund_id), refund);
         Ok(())
     }
 
@@ -5911,6 +6729,134 @@ impl VaultRegistry {
         Self::validate_tx_hash(tx_hash)
     }
 
+    /// Accrue a settled payment's shares to claimable balances (#397).
+    ///
+    /// Credits the payment's creator with `creator_remainder`, the royalty
+    /// recipient (the resource override, else the global fee recipient) with
+    /// `royalty_fee`, and the global fee recipient with `recipient_fee`.
+    /// `destination_fee` (burn or charity) is not claimable. A share with no
+    /// recipient is not accrued.
+    fn credit_settlement_balances(
+        env: &Env,
+        receipt_id: &String,
+        resource_id: &String,
+        amount: i128,
+    ) -> Result<(), Error> {
+        let asset: Option<Address> = env
+            .storage()
+            .persistent()
+            .get(&AssetKey::PaymentAsset(receipt_id.clone()));
+        let creator: Option<Address> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PaymentRecipient(receipt_id.clone()));
+        let resource: Option<Resource> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Resource(resource_id.clone()));
+        let fee_recipient = env
+            .storage()
+            .instance()
+            .get::<DataKey, FeeConfig>(&DataKey::FeeConfig)
+            .and_then(|config| config.fee_recipient);
+        let royalty_recipient = resource
+            .and_then(|r| r.royalty_recipient)
+            .or_else(|| fee_recipient.clone());
+        let include_royalty = !Self::royalty_opt_out(env, resource_id);
+        let split = fee_split_preview::compute_with_royalty(env, amount, include_royalty)?;
+
+        if let Some(creator) = creator {
+            Self::credit_claimable(env, &creator, &asset, split.creator_remainder)?;
+        }
+        if let Some(royalty) = royalty_recipient {
+            Self::credit_claimable(env, &royalty, &asset, split.royalty_fee)?;
+        }
+        if let Some(fee) = fee_recipient {
+            Self::credit_claimable(env, &fee, &asset, split.recipient_fee)?;
+        }
+        Ok(())
+    }
+
+    fn credit_claimable(
+        env: &Env,
+        recipient: &Address,
+        asset: &Option<Address>,
+        amount: i128,
+    ) -> Result<(), Error> {
+        if amount <= 0 {
+            return Ok(());
+        }
+        let key = AssetKey::Claimable(recipient.clone(), asset.clone());
+        let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+        let next = current
+            .checked_add(amount)
+            .ok_or(Error::ArithmeticOverflow)?;
+        env.storage().persistent().set(&key, &next);
+        Self::bump_persistent(env, &key);
+        Ok(())
+    }
+
+    /// Take the reentrancy lock for a guarded entry point (#398). Fails with
+    /// `ReentrantCall` if it is already held. The lock lives in temporary
+    /// storage and is released by `exit_guard` on every path, including errors.
+    fn enter_guard(env: &Env) -> Result<(), Error> {
+        let key = AuxKey::ReentrancyLock;
+        if env.storage().temporary().has(&key) {
+            return Err(Error::ReentrantCall);
+        }
+        env.storage().temporary().set(&key, &true);
+        Ok(())
+    }
+
+    fn exit_guard(env: &Env) {
+        env.storage().temporary().remove(&AuxKey::ReentrancyLock);
+    }
+
+    fn load_supported_assets(env: &Env) -> Vec<Address> {
+        env.storage()
+            .instance()
+            .get(&AssetKey::SupportedAssets)
+            .unwrap_or_else(|| Vec::new(env))
+    }
+
+    fn asset_in(assets: &Vec<Address>, asset: &Address) -> bool {
+        assets.iter().any(|listed| listed == *asset)
+    }
+
+    fn configured_asset(env: &Env, resource_id: &String) -> Option<Address> {
+        env.storage()
+            .persistent()
+            .get(&AssetKey::ResourceAsset(resource_id.clone()))
+    }
+
+    /// Reject a payment or lease whose asset does not match the resource's
+    /// configuration. Runs before any state is written.
+    fn check_asset_for_resource(
+        env: &Env,
+        resource_id: &String,
+        asset: &Option<Address>,
+    ) -> Result<(), Error> {
+        let configured = Self::configured_asset(env, resource_id);
+        match asset {
+            None => {
+                if configured.is_some() {
+                    Err(Error::AssetMismatch)
+                } else {
+                    Ok(())
+                }
+            }
+            Some(supplied) => {
+                if !Self::asset_in(&Self::load_supported_assets(env), supplied) {
+                    return Err(Error::AssetNotSupported);
+                }
+                if configured.as_ref() != Some(supplied) {
+                    return Err(Error::AssetMismatch);
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// Store a new `Escrowed` receipt with its secondary indexes and emit the
     /// `payment` event. Callers run `check_payment_args` first.
     fn write_payment(
@@ -5998,7 +6944,7 @@ impl VaultRegistry {
         Self::bump_persistent(env, &buyer_res_key);
 
         env.events()
-            .publish((symbol_short!("payment"), receipt_id), receipt.clone());
+            .publish((crate::events::TOPIC_PAYMENT, receipt_id), receipt.clone());
         Ok(receipt)
     }
 
@@ -6193,29 +7139,46 @@ impl VaultRegistry {
         if !allowed {
             return Err(Error::InvalidLifecycleTransition);
         }
-        Self::transition_state(env, resource, next);
+        Self::apply_lifecycle_transition(env, resource, next);
         Ok(())
     }
 
-    fn transition_state(env: &Env, resource: &mut Resource, next: ResourceState) {
-        let was_listed = resource.state == ResourceState::Listed;
+    /// The only place a lifecycle state change is persisted and its listed-count
+    /// indexes are adjusted (#414). Every transition (`set_listed`,
+    /// `freeze_resource`, `open_dispute`, `resolve_dispute`, `emergency_delist`,
+    /// `reactivate_resource`, `tombstone_resource`) goes through here.
+    ///
+    /// Count deltas are derived from the stored prior state, never from the
+    /// caller's intent, so a repeated or same-state transition is a no-op for
+    /// the counters and can never double-decrement `ListedCount` or
+    /// `CreatorListedCount`. Callers still validate the edge before calling.
+    fn apply_lifecycle_transition(env: &Env, resource: &mut Resource, next: ResourceState) {
+        let prev = resource.state;
+        if prev == next {
+            return;
+        }
+        let was_listed = prev == ResourceState::Listed;
         let becomes_listed = next == ResourceState::Listed;
         resource.state = next;
         resource.listed = becomes_listed;
         Self::save(env, resource);
-        // Maintain the listed count indexes, global and per creator.
-        if !was_listed && becomes_listed {
-            Self::bump_listed_count(env, 1);
-            Self::bump_creator_listed_count(env, &resource.creator, 1);
-        } else if was_listed && !becomes_listed {
-            Self::bump_listed_count(env, -1);
-            Self::bump_creator_listed_count(env, &resource.creator, -1);
+        match (was_listed, becomes_listed) {
+            (false, true) => {
+                Self::bump_listed_count(env, 1);
+                Self::bump_creator_listed_count(env, &resource.creator, 1);
+            }
+            (true, false) => {
+                Self::bump_listed_count(env, -1);
+                Self::bump_creator_listed_count(env, &resource.creator, -1);
+            }
+            _ => {}
         }
     }
 
-    /// Adjust the listed-count index by a signed delta. Panics on underflow
-    /// (should never happen in production because the delta is always paired
-    /// with a prior state check).
+    /// Adjust the listed-count index by a signed delta. Traps on overflow or
+    /// underflow (should never happen in production because the delta is always
+    /// paired with a prior state check). A bare `panic!()` is used instead of
+    /// `.expect("…")` so no message strings are pulled into the WASM binary.
     fn bump_listed_count(env: &Env, delta: i32) {
         let current: u32 = env
             .storage()
@@ -6224,12 +7187,17 @@ impl VaultRegistry {
             .unwrap_or(0);
         let next = if delta > 0 {
             current
-                .checked_add(delta as u32)
+                .checked_add(delta.unsigned_abs())
                 .expect("listed count overflow")
+            match current.checked_add(delta as u32) {
+                Some(next) => next,
+                None => panic!(),
+            }
         } else {
-            current
-                .checked_sub(delta.unsigned_abs())
-                .expect("listed count underflow")
+            match current.checked_sub(delta.unsigned_abs()) {
+                Some(next) => next,
+                None => panic!(),
+            }
         };
         env.storage().instance().set(&DataKey::ListedCount, &next);
         Self::bump_instance(env);
@@ -6287,6 +7255,58 @@ impl VaultRegistry {
         env.storage()
             .persistent()
             .extend_ttl(key, LIFETIME_THRESHOLD, BUMP_AMOUNT);
+    }
+
+    /// Append an immutable revision for the metadata pointer `metadata` that was
+    /// just written to `resource`. Once the log holds `MAX_METADATA_REVISIONS`
+    /// entries, the oldest is evicted (ring-buffer behaviour).
+    fn append_metadata_revision(
+        env: &Env,
+        id: &String,
+        resource: &Resource,
+        metadata: &String,
+    ) -> Result<(), Error> {
+        let key = DataKey::MetadataRevisions(id.clone());
+        let log: Vec<MetadataRevision> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or(Vec::new(env));
+
+        let next_revision = if log.is_empty() {
+            1
+        } else {
+            let last = log
+                .get(log.len() - 1)
+                .ok_or(Error::CountOverflow)?;
+            last.revision
+                .checked_add(1)
+                .ok_or(Error::CountOverflow)?
+        };
+
+        let digest = env
+            .crypto()
+            .sha256(&Bytes::from_slice(env, &Self::string_bytes(metadata)));
+        let entry = MetadataRevision {
+            revision: next_revision,
+            content_hash: resource.content_hash.clone(),
+            metadata_uri_hash: BytesN::from_array(env, &digest.to_array()),
+            ledger_ts: env.ledger().timestamp(),
+        };
+
+        // Keep only the newest `MAX_METADATA_REVISIONS - 1` existing entries so
+        // that appending `entry` leaves the log at the cap.
+        let keep_from = (log.len() + 1).saturating_sub(MAX_METADATA_REVISIONS);
+        let mut bounded: Vec<MetadataRevision> = Vec::new(env);
+        for index in keep_from..log.len() {
+            if let Some(revision) = log.get(index) {
+                bounded.push_back(revision);
+            }
+        }
+        bounded.push_back(entry);
+        env.storage().persistent().set(&key, &bounded);
+        Self::bump_persistent(env, &key);
+        Ok(())
     }
 
     fn bump_instance(env: &Env) {
@@ -6486,17 +7506,23 @@ impl VaultRegistry {
 
     /// Adjust `creator`'s listed-count index by a signed delta. Same contract
     /// as `bump_listed_count`: the delta is always paired with a prior state
-    /// check, so underflow would be a logic error and panics.
+    /// check, so underflow would be a logic error and traps. Uses a bare
+    /// `panic!()` so no message strings are included in the WASM binary.
     fn bump_creator_listed_count(env: &Env, creator: &Address, delta: i32) {
         let current = Self::creator_listed(env, creator);
         let next = if delta > 0 {
             current
-                .checked_add(delta as u32)
+                .checked_add(delta.unsigned_abs())
                 .expect("creator listed count overflow")
+            match current.checked_add(delta as u32) {
+                Some(next) => next,
+                None => panic!(),
+            }
         } else {
-            current
-                .checked_sub(delta.unsigned_abs())
-                .expect("creator listed count underflow")
+            match current.checked_sub(delta.unsigned_abs()) {
+                Some(next) => next,
+                None => panic!(),
+            }
         };
         env.storage()
             .instance()
@@ -6524,7 +7550,7 @@ impl VaultRegistry {
             .set(&DataKey::Verifier(verifier.clone()), &true);
         Self::bump_instance(env);
         env.events().publish(
-            (symbol_short!("addverif"), verifier.clone()),
+            (crate::events::TOPIC_ADDVERIF, verifier.clone()),
             RoleChange {
                 admin: admin.clone(),
                 target: verifier,
@@ -6539,7 +7565,7 @@ impl VaultRegistry {
             .set(&DataKey::Verifier(verifier.clone()), &false);
         Self::bump_instance(env);
         env.events().publish(
-            (symbol_short!("rmverif"), verifier.clone()),
+            (crate::events::TOPIC_RMVERIF, verifier.clone()),
             RoleChange {
                 admin: admin.clone(),
                 target: verifier,
@@ -6604,7 +7630,7 @@ impl VaultRegistry {
     fn emit_anchor_failure(env: &Env, failure: AnchorFailure) {
         let resource_id = failure.resource_id.clone();
         env.events()
-            .publish((symbol_short!("anchrfail"), resource_id), failure);
+            .publish((crate::events::TOPIC_ANCHRFAIL, resource_id), failure);
     }
 
     /// Persist an [`AnchorFailure`] for `(resource_id, buyer)` and emit
@@ -6704,7 +7730,7 @@ impl VaultRegistry {
         env.storage().persistent().set(&key, &lease);
         Self::bump_persistent(env, &key);
         env.events()
-            .publish((symbol_short!("lease"), resource_id), lease.clone());
+            .publish((crate::events::TOPIC_LEASE, resource_id), lease.clone());
         Ok(lease)
     }
 
@@ -6740,7 +7766,7 @@ impl VaultRegistry {
             env.storage().persistent().remove(&failure_key);
         }
         env.events()
-            .publish((symbol_short!("anchor"), resource_id), anchor);
+            .publish((crate::events::TOPIC_ANCHOR, resource_id), anchor);
     }
 
     /// Return `ContractPaused` if the emergency pause flag is active.
@@ -7087,13 +8113,13 @@ impl VaultRegistry {
             content_hash,
         };
         env.events()
-            .publish((symbol_short!("register"), id.clone()), event);
+            .publish((crate::events::TOPIC_REGISTER, id.clone()), event);
 
         if let Some(memo) = memo_hash {
             let memo_key = DataKey::MemoHash(id.clone());
             env.storage().persistent().set(&memo_key, &memo);
             Self::bump_persistent(&env, &memo_key);
-            env.events().publish((symbol_short!("regmemo"), id), memo);
+            env.events().publish((crate::events::TOPIC_REGMEMO, id), memo);
         }
         Ok(())
     }
