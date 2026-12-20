@@ -326,4 +326,48 @@ describe("BuyModal & useBuyResource (#219, #369)", () => {
     expect(canTransitionBuyStatus("idle", "settled")).toBe(false);
     expect(canTransitionBuyStatus("idle", "settling")).toBe(false);
   });
+
+  it("traps Tab focus inside the modal and restores focus on Escape", async () => {
+    const user = userEvent.setup();
+
+    const Trigger = () => {
+      const [open, setOpen] = React.useState(false);
+      return (
+        <div>
+          <button type="button" onClick={() => setOpen(true)}>
+            Open Buy
+          </button>
+          <button type="button">Background Button</button>
+          {open && (
+            <BuyModal {...defaultProps} walletAddress="GWALLET123" onClose={() => setOpen(false)} />
+          )}
+        </div>
+      );
+    };
+
+    render(<Trigger />);
+    const trigger = screen.getByRole("button", { name: /open buy/i });
+    const backgroundBtn = screen.getByRole("button", { name: /background button/i });
+    await user.click(trigger);
+
+    const dialog = screen.getByRole("dialog", { name: /buy resource/i });
+    expect(dialog).toHaveAttribute("aria-modal", "true");
+    expect(dialog).toHaveAttribute("aria-labelledby");
+
+    // Cycle Tab through all focusable controls; focus never escapes to background
+    for (let i = 0; i < 6; i++) {
+      await user.tab();
+      expect(dialog.contains(document.activeElement)).toBe(true);
+      expect(document.activeElement).not.toBe(backgroundBtn);
+    }
+
+    // Shift+Tab also stays trapped inside dialog
+    await user.tab({ shift: true });
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    // Escape closes dialog and restores focus to trigger
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(trigger);
+  });
 });

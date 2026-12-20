@@ -1,17 +1,25 @@
 import { type Resource, Networks } from "@mindvault/registry-client";
 import { signedPublisherFetch } from "./requestSignature.js";
+import {
+  uploadFormDataWithProgress,
+  type UploadProgressEvent,
+} from "../lib/fileUpload.js";
 
-export type { Resource };
+export type { Resource, UploadProgressEvent };
 export { Networks as registryNetworks };
 
 const API_BASE = import.meta.env.VITE_API_URL ?? "";
 
+export type CatalogSort = "newest" | "price_asc" | "price_desc" | "title";
+
 export interface CatalogFilters {
   search?: string;
+  tag?: string;
   minPrice?: string;
   maxPrice?: string;
   verificationStatus?: "all" | "verified" | "pending" | "rejected";
   resourceType?: "all" | "file" | "link";
+  sort?: CatalogSort;
 }
 
 export interface ResourceMeta {
@@ -50,6 +58,7 @@ export async function fetchCatalog(filters?: CatalogFilters): Promise<any[]> {
     params.set("verificationStatus", filters.verificationStatus);
   if (filters?.resourceType && filters.resourceType !== "all")
     params.set("resourceType", filters.resourceType);
+  if (filters?.sort && filters.sort !== "newest") params.set("sort", filters.sort);
 
   const qs = params.toString();
   const res = await fetch(`${API_BASE}/resources${qs ? `?${qs}` : ""}`);
@@ -275,16 +284,36 @@ export async function publishLinkResource(
   return res.json();
 }
 
+export interface PublishFileOptions {
+  signal?: AbortSignal;
+  onProgress?: (progress: UploadProgressEvent) => void;
+  idempotencyKey?: string;
+}
+
 export async function publishFileResource(
   formData: FormData,
   apiKey: string,
-  signal?: AbortSignal,
+  signalOrOptions?: AbortSignal | PublishFileOptions,
 ): Promise<any> {
+  const options: PublishFileOptions =
+    signalOrOptions instanceof AbortSignal
+      ? { signal: signalOrOptions }
+      : (signalOrOptions ?? {});
+
+  if (options.onProgress || options.idempotencyKey || typeof XMLHttpRequest !== "undefined") {
+    return uploadFormDataWithProgress(`${API_BASE}/resources`, formData, {
+      apiKey,
+      signal: options.signal,
+      onProgress: options.onProgress,
+      idempotencyKey: options.idempotencyKey,
+    });
+  }
+
   const res = await fetch(`${API_BASE}/resources`, {
     method: "POST",
     headers: { "x-api-key": apiKey },
     body: formData,
-    signal,
+    signal: options.signal,
   });
   if (!res.ok) {
     const { error } = await res.json().catch(() => ({ error: undefined }));

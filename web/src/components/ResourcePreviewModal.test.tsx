@@ -214,4 +214,54 @@ describe("ResourcePreviewModal", () => {
     });
     expect(screen.queryByRole("button", { name: /copy content hash/i })).not.toBeInTheDocument();
   });
+
+  it("traps Tab and Shift+Tab focus inside the preview dialog", async () => {
+    vi.mocked(fetchResourceMeta).mockResolvedValue(mockResourceMeta);
+    const user = userEvent.setup();
+
+    const Trigger = () => {
+      const [open, setOpen] = React.useState(false);
+      return (
+        <div>
+          <button type="button" onClick={() => setOpen(true)}>
+            Open Preview
+          </button>
+          <button type="button">Outside Control</button>
+          {open && (
+            <ResourcePreviewModal
+              resourceId="res-1"
+              onClose={() => setOpen(false)}
+              onCopyUrl={mockOnCopyUrl}
+            />
+          )}
+        </div>
+      );
+    };
+
+    render(<Trigger />);
+    const trigger = screen.getByRole("button", { name: /open preview/i });
+    const outside = screen.getByRole("button", { name: /outside control/i });
+    await user.click(trigger);
+
+    await waitFor(() => {
+      expect(screen.getByText("Test Resource")).toBeInTheDocument();
+    });
+
+    const dialog = screen.getByRole("dialog", { name: "Resource Preview" });
+    expect(dialog).toHaveAttribute("aria-modal", "true");
+    expect(dialog).toHaveAttribute("aria-labelledby", "preview-title");
+
+    for (let i = 0; i < 6; i++) {
+      await user.tab();
+      expect(dialog.contains(document.activeElement)).toBe(true);
+      expect(document.activeElement).not.toBe(outside);
+    }
+
+    await user.tab({ shift: true });
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(trigger);
+  });
 });

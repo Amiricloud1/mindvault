@@ -1,3 +1,4 @@
+import React from "react";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
@@ -164,5 +165,52 @@ describe("RegisterModal", () => {
     });
     await user.click(screen.getByRole("button", { name: /cancel/i }));
     expect(onClose).toHaveBeenCalled();
+  });
+
+  it("enforces ARIA dialog semantics, traps Tab focus, and restores focus on Escape", async () => {
+    const user = userEvent.setup();
+
+    const Trigger = () => {
+      const [open, setOpen] = React.useState(false);
+      return (
+        <div>
+          <button type="button" onClick={() => setOpen(true)}>
+            Open Register
+          </button>
+          <button type="button">Outside Action</button>
+          {open && (
+            <RegisterModal
+              resourceId="res-1"
+              apiKey="key-1"
+              onClose={() => setOpen(false)}
+              onConfirmed={onConfirmed}
+            />
+          )}
+        </div>
+      );
+    };
+
+    render(<Trigger />);
+    const trigger = screen.getByRole("button", { name: /open register/i });
+    const outside = screen.getByRole("button", { name: /outside action/i });
+    await user.click(trigger);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /sign & submit/i })).toBeInTheDocument();
+    });
+
+    const dialog = screen.getByRole("dialog", { name: /register on blockchain/i });
+    expect(dialog).toHaveAttribute("aria-modal", "true");
+    expect(dialog).toHaveAttribute("aria-labelledby");
+
+    for (let i = 0; i < 6; i++) {
+      await user.tab();
+      expect(dialog.contains(document.activeElement)).toBe(true);
+      expect(document.activeElement).not.toBe(outside);
+    }
+
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(trigger);
   });
 });

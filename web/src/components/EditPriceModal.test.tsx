@@ -1,3 +1,4 @@
+import React from "react";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, it, expect, vi, beforeEach } from "vitest";
@@ -145,5 +146,61 @@ describe("EditPriceModal", () => {
 
     await user.click(screen.getByRole("button", { name: /cancel/i }));
     expect(onClose).toHaveBeenCalled();
+  });
+
+  it("enforces ARIA dialog semantics, traps focus, restores focus on Escape, and blocks Escape while busy", async () => {
+    const user = userEvent.setup();
+
+    const Trigger = () => {
+      const [open, setOpen] = React.useState(false);
+      return (
+        <div>
+          <button type="button" onClick={() => setOpen(true)}>
+            Open Edit Price
+          </button>
+          <button type="button">Outside Action</button>
+          {open && (
+            <EditPriceModal
+              resourceId="res-1"
+              currentPrice="2.50"
+              apiKey="key-1"
+              onClose={() => setOpen(false)}
+              onConfirmed={onConfirmed}
+            />
+          )}
+        </div>
+      );
+    };
+
+    render(<Trigger />);
+    const trigger = screen.getByRole("button", { name: /open edit price/i });
+    const outside = screen.getByRole("button", { name: /outside action/i });
+    await user.click(trigger);
+
+    const dialog = screen.getByRole("dialog", { name: /edit price/i });
+    expect(dialog).toHaveAttribute("aria-modal", "true");
+    expect(dialog).toHaveAttribute("aria-labelledby");
+
+    for (let i = 0; i < 6; i++) {
+      await user.tab();
+      expect(dialog.contains(document.activeElement)).toBe(true);
+      expect(document.activeElement).not.toBe(outside);
+    }
+
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(trigger);
+
+    // Block Escape while transaction is signing
+    vi.mocked(useEditPrice).mockReturnValue({
+      status: "signing",
+      newPrice: null,
+      error: null,
+      networkWarning: null,
+      editPrice: mockEditPrice,
+    });
+    await user.click(trigger);
+    await user.keyboard("{Escape}");
+    expect(screen.getByRole("dialog", { name: /edit price/i })).toBeInTheDocument();
   });
 });

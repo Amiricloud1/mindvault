@@ -1,6 +1,7 @@
 /// <reference path="../types/freighter.d.ts" />
 import React, { useState } from "react";
 import { prepareRegisterTx, submitRegisterTx, RegistrationError } from "../api/resources.js";
+import { ModalDialog } from "./ModalDialog.js";
 import { getActiveWalletAdapter, type WalletAdapter } from "../lib/walletAdapter.js";
 
 interface RegisterModalProps {
@@ -95,159 +96,177 @@ export function RegisterModal({
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-50">
-      <div className="w-full max-w-md rounded-lg bg-white p-6 shadow-xl">
-        <div className="mb-4 flex items-center justify-between">
-          <h2 className="text-lg font-semibold text-gray-900">Register on Blockchain</h2>
-          <button
-            onClick={onClose}
-            className="text-gray-400 hover:text-gray-600"
-            disabled={state === "submitting"}
-          >
-            ✕
-          </button>
-        </div>
+    <ModalDialog
+      title="Register on Blockchain"
+      onClose={onClose}
+      preventClose={state === "submitting"}
+      closeLabel="Close dialog"
+      maxWidthClassName="max-w-md"
+    >
+      <div className="mb-6">
+        {state === "preparing" && (
+          <div role="status" aria-busy="true" className="flex items-center gap-3">
+            <div className="h-5 w-5 animate-spin rounded-full border-2 border-indigo-600 border-t-transparent" />
+            <span className="text-sm text-gray-600 dark:text-gray-300">
+              Preparing transaction...
+            </span>
+          </div>
+        )}
 
-        <div className="mb-6">
-          {state === "preparing" && (
+        {state === "signing" && (
+          <div className="space-y-4">
             <div className="flex items-center gap-3">
-              <div className="h-5 w-5 animate-spin rounded-full border-2 border-indigo-600 border-t-transparent"></div>
-              <span className="text-sm text-gray-600">Preparing transaction...</span>
-            </div>
-          )}
-
-          {state === "signing" && (
-            <div className="space-y-4">
-              <div className="flex items-center gap-3">
-                <div className="flex h-8 w-8 items-center justify-center rounded-full bg-indigo-100">
-                  <span className="text-sm font-medium text-indigo-600">1</span>
-                </div>
-                <span className="text-sm text-gray-900">Ready to sign transaction</span>
+              <div className="flex h-8 w-8 items-center justify-center rounded-full bg-indigo-100 dark:bg-indigo-900/50">
+                <span className="text-sm font-medium text-indigo-600 dark:text-indigo-300">1</span>
               </div>
-              <p className="text-sm text-gray-600">
-                Click "Sign & Submit" to open your Freighter wallet and sign the registration
-                transaction.
-              </p>
+              <span className="text-sm text-gray-900 dark:text-gray-100">
+                Ready to sign transaction
+              </span>
             </div>
-          )}
+            <p className="text-sm text-gray-600 dark:text-gray-300">
+              Click "Sign & Submit" to open your Freighter wallet and sign the registration
+              transaction.
+            </p>
+          </div>
+        )}
 
-          {state === "submitting" && (
-            <div className="space-y-4">
-              <div className="flex items-center gap-3">
-                <div className="h-5 w-5 animate-spin rounded-full border-2 border-indigo-600 border-t-transparent"></div>
-                <span className="text-sm text-gray-600">Submitting to blockchain...</span>
-              </div>
-              <p className="text-sm text-gray-500">
-                This may take up to 30 seconds. Please wait...
-              </p>
+        {state === "submitting" && (
+          <div role="status" aria-busy="true" className="space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="h-5 w-5 animate-spin rounded-full border-2 border-indigo-600 border-t-transparent" />
+              <span className="text-sm text-gray-600 dark:text-gray-300">
+                Submitting to blockchain...
+              </span>
             </div>
-          )}
+            <p className="text-sm text-gray-500 dark:text-gray-400">
+              This may take up to 30 seconds. Please wait...
+            </p>
+          </div>
+        )}
 
-          {state === "success" && (
-            <div className="space-y-4">
-              <div className="flex items-center gap-3">
-                <div className="flex h-8 w-8 items-center justify-center rounded-full bg-green-100">
-                  <span className="text-green-600">✓</span>
-                </div>
-                <span className="text-sm font-medium text-green-900">Registration successful!</span>
+        {state === "success" && (
+          <div className="space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="flex h-8 w-8 items-center justify-center rounded-full bg-green-100 dark:bg-green-900/50">
+                <span className="text-green-600 dark:text-green-400">✓</span>
               </div>
-              <p className="text-sm text-gray-600">
-                Your resource has been registered on the Stellar blockchain.
-              </p>
-              {txHash && (
-                <a
-                  href={getExplorerUrl(txHash)}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-2 rounded-lg bg-indigo-50 px-3 py-2 text-sm font-medium text-indigo-700 hover:bg-indigo-100"
+              <span className="text-sm font-medium text-green-900 dark:text-green-300">
+                Registration successful!
+              </span>
+            </div>
+            <p className="text-sm text-gray-600 dark:text-gray-300">
+              Your resource has been registered on the Stellar blockchain.
+            </p>
+            {txHash && (
+              <a
+                href={getExplorerUrl(txHash)}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-2 rounded-lg bg-indigo-50 px-3 py-2 text-sm font-medium text-indigo-700 hover:bg-indigo-100 dark:bg-indigo-900/40 dark:text-indigo-300"
+              >
+                View on Stellar Explorer
+                <svg
+                  className="h-4 w-4"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                  aria-hidden="true"
                 >
-                  View on Stellar Explorer
-                  <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      strokeWidth={2}
-                      d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"
-                    />
-                  </svg>
-                </a>
-              )}
-            </div>
-          )}
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeWidth={2}
+                    d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"
+                  />
+                </svg>
+              </a>
+            )}
+          </div>
+        )}
 
-          {state === "failed" && (
-            <div className="space-y-4">
-              <div className="flex items-center gap-3">
-                <div className="flex h-8 w-8 items-center justify-center rounded-full bg-red-100">
-                  <span className="text-red-600">✕</span>
-                </div>
-                <span className="text-sm font-medium text-red-900">Registration failed</span>
+        {state === "failed" && (
+          <div role="alert" className="space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="flex h-8 w-8 items-center justify-center rounded-full bg-red-100 dark:bg-red-900/50">
+                <span className="text-red-600 dark:text-red-400">✕</span>
               </div>
-              <p className="text-sm text-red-600">{error}</p>
-
-              {nextSteps.length > 0 && (
-                <div className="rounded-lg bg-amber-50 p-3">
-                  <p className="mb-1 text-xs font-semibold uppercase tracking-wide text-amber-800">
-                    What to do next
-                  </p>
-                  <ul className="list-disc space-y-1 pl-5 text-sm text-amber-900">
-                    {nextSteps.map((step, i) => (
-                      <li key={i}>{step}</li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-
-              {failedTxHash && (
-                <a
-                  href={getExplorerUrl(failedTxHash)}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-2 rounded-lg bg-indigo-50 px-3 py-2 text-sm font-medium text-indigo-700 hover:bg-indigo-100"
-                >
-                  Check transaction status on Stellar Explorer
-                  <svg className="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      strokeWidth={2}
-                      d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"
-                    />
-                  </svg>
-                </a>
-              )}
+              <span className="text-sm font-medium text-red-900 dark:text-red-300">
+                Registration failed
+              </span>
             </div>
-          )}
-        </div>
+            <p className="text-sm text-red-600 dark:text-red-400">{error}</p>
 
-        <div className="flex gap-3">
-          {state === "signing" && (
-            <button
-              onClick={signAndSubmit}
-              className="flex-1 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700"
-            >
-              Sign & Submit
-            </button>
-          )}
+            {nextSteps.length > 0 && (
+              <div className="rounded-lg bg-amber-50 p-3 dark:bg-amber-950">
+                <p className="mb-1 text-xs font-semibold uppercase tracking-wide text-amber-800 dark:text-amber-300">
+                  What to do next
+                </p>
+                <ul className="list-disc space-y-1 pl-5 text-sm text-amber-900 dark:text-amber-200">
+                  {nextSteps.map((step, i) => (
+                    <li key={i}>{step}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
 
-          {state === "failed" && (
-            <button
-              onClick={prepareTransaction}
-              className="flex-1 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700"
-            >
-              Try Again
-            </button>
-          )}
-
-          <button
-            onClick={onClose}
-            disabled={state === "submitting"}
-            className="flex-1 rounded-lg border border-gray-300 px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {state === "success" ? "Close" : "Cancel"}
-          </button>
-        </div>
+            {failedTxHash && (
+              <a
+                href={getExplorerUrl(failedTxHash)}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-2 rounded-lg bg-indigo-50 px-3 py-2 text-sm font-medium text-indigo-700 hover:bg-indigo-100 dark:bg-indigo-900/40 dark:text-indigo-300"
+              >
+                Check transaction status on Stellar Explorer
+                <svg
+                  className="h-4 w-4"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                  aria-hidden="true"
+                >
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeWidth={2}
+                    d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"
+                  />
+                </svg>
+              </a>
+            )}
+          </div>
+        )}
       </div>
-    </div>
+
+      <div className="flex gap-3">
+        {state === "signing" && (
+          <button
+            type="button"
+            onClick={signAndSubmit}
+            className="flex-1 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700"
+          >
+            Sign & Submit
+          </button>
+        )}
+
+        {state === "failed" && (
+          <button
+            type="button"
+            onClick={prepareTransaction}
+            className="flex-1 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700"
+          >
+            Try Again
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={onClose}
+          disabled={state === "submitting"}
+          className="flex-1 rounded-lg border border-gray-300 px-4 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-gray-600 dark:text-gray-300 dark:hover:bg-gray-700"
+        >
+          {state === "success" ? "Close" : "Cancel"}
+        </button>
+      </div>
+    </ModalDialog>
   );
 }
