@@ -2,10 +2,7 @@
 
 use soroban_sdk::{contracttype, Env};
 
-use crate::{
-    DataKey, Error, FeeConfig, FeeDestinationConfig, FEE_BPS_DENOM, MAX_FEE_DESTINATION_BPS,
-    MAX_PRICE,
-};
+use crate::{math, DataKey, Error, FeeConfig, FeeDestinationConfig, MAX_PRICE};
 
 /// `amount * bps / FEE_BPS_DENOM` (floor). Overflow of the intermediate product
 /// is reported as a typed error instead of saturating silently.
@@ -112,15 +109,32 @@ pub(crate) fn compute_with_royalty(
     let creator_remainder = amount
         .checked_sub(total_fee)
         .ok_or(Error::TotalFeeTooHigh)?;
+    // No fee config means zero platform and royalty rates, which the shared
+    // formula turns into an all-zero split with the full amount to the creator.
+    let (platform_bps, royalty_bps, has_recipient) = match fee_config {
+        Some(ref config) => (
+            config.platform_fee_bps,
+            if include_royalty { config.royalty_bps } else { 0 },
+            config.fee_recipient.is_some(),
+        ),
+        None => (0, 0, false),
+    };
+    let split = math::fee_split(
+        amount,
+        platform_bps,
+        royalty_bps,
+        dest_config.bps,
+        has_recipient,
+    );
 
     Ok(FeeSplitPreview {
         amount,
-        platform_fee,
-        destination_fee,
-        recipient_fee,
-        royalty_fee,
-        total_fee,
-        creator_remainder,
+        platform_fee: split.platform_fee,
+        destination_fee: split.destination_fee,
+        recipient_fee: split.recipient_fee,
+        royalty_fee: split.royalty_fee,
+        total_fee: split.total_fee,
+        creator_remainder: split.creator_remainder,
     })
 }
 
