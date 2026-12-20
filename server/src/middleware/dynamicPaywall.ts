@@ -22,6 +22,20 @@ export function __resetDynamicPaywallCache(): void {
   middlewareCache.clear();
 }
 
+/**
+ * Detect a circuit-breaker open error surfaced by registryClient so the
+ * paywall can fail fast with 503 + Retry-After instead of a generic error.
+ */
+function getCircuitRetryAfterMs(err: unknown): number | null {
+  if (!err || typeof err !== "object") return null;
+  const e = err as { code?: string; retryAfterMs?: number; cause?: unknown };
+  if (e.code === "CIRCUIT_OPEN" && typeof e.retryAfterMs === "number") {
+    return e.retryAfterMs;
+  }
+  if (e.cause) return getCircuitRetryAfterMs(e.cause);
+  return null;
+}
+
 export async function dynamicPaywall(req: Request, res: Response, next: NextFunction) {
   // Resumed downloads validated by downloadTokenAuth bypass the x402 paywall
   // so interrupted buyers can finish streaming without repaying (#356).
@@ -57,6 +71,18 @@ export async function dynamicPaywall(req: Request, res: Response, next: NextFunc
     onChainPrice = onChain.price;
     onChainCreator = onChain.creator;
   } catch (err) {
+    const retryAfterMs = getCircuitRetryAfterMs(err);
+    if (retryAfterMs !== null) {
+      const retryAfterSec = Math.max(1, Math.ceil(retryAfterMs / 1000));
+      res.setHeader("Retry-After", String(retryAfterSec));
+      res.status(503).json({
+        error: "circuit_open",
+        message: "Upstream registry temporarily unavailable. Please retry shortly.",
+        resourceId,
+        retryAfterSeconds: retryAfterSec,
+      });
+      return;
+    }
     const message = err instanceof Error ? err.message : String(err);
     const cause =
       err instanceof Error && err.cause instanceof Error ? err.cause.message : undefined;
@@ -113,6 +139,18 @@ export async function dynamicPaywall(req: Request, res: Response, next: NextFunc
         finalPrice = onchainPriceUsdc;
       }
     } catch (error) {
+      const retryAfterMs = getCircuitRetryAfterMs(error);
+      if (retryAfterMs !== null) {
+        const retryAfterSec = Math.max(1, Math.ceil(retryAfterMs / 1000));
+        res.setHeader("Retry-After", String(retryAfterSec));
+        res.status(503).json({
+          error: "circuit_open",
+          message: "Upstream registry temporarily unavailable. Please retry shortly.",
+          resourceId,
+          retryAfterSeconds: retryAfterSec,
+        });
+        return;
+      }
       getLogger().warn(
         { event: "paywall_onchain_price_fallback", resourceId, err: error },
         "failed to fetch on-chain price; using database price",
