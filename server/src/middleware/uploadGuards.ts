@@ -1,5 +1,6 @@
 import multer, { MulterError } from "multer";
 import type { Request, Response, NextFunction, RequestHandler } from "express";
+import { createHash } from "node:crypto";
 import { config } from "../config.js";
 import { parseAllowedMimeTypes, validateUpload } from "../lib/uploadValidation.js";
 
@@ -42,6 +43,10 @@ export function singleFileUpload(field = "file"): RequestHandler {
  * Rejects uploads whose content type is not allow-listed, or whose declared
  * type does not match the detected magic bytes, with 415 — before the storage
  * write. No-ops for non-file (e.g. link) requests.
+ *
+ * Also computes a streaming SHA-256 digest of the uploaded bytes and attaches
+ * it to the request as `contentSha256` / `byteSize` so downstream handlers can
+ * persist it without re-reading the buffer.
  */
 export function validateUploadContentType(req: Request, res: Response, next: NextFunction): void {
   if (!req.file) {
@@ -54,6 +59,11 @@ export function validateUploadContentType(req: Request, res: Response, next: Nex
     res.status(result.status).json({ error: result.error });
     return;
   }
+
+  const hash = createHash("sha256");
+  hash.update(req.file.buffer);
+  (req as Request & { contentSha256?: string; byteSize?: number }).contentSha256 = hash.digest("hex");
+  (req as Request & { contentSha256?: string; byteSize?: number }).byteSize = req.file.buffer.length;
 
   next();
 }

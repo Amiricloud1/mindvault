@@ -58,6 +58,10 @@ export const resources = pgTable(
     storagePath: text("storage_path"),
     thumbnailPath: text("thumbnail_path"),
     contentHash: text("content_hash"),
+    // Streaming SHA-256 digest of the uploaded file bytes (#351).
+    contentSha256: text("content_sha256"),
+    // Exact byte length of the uploaded file (#351).
+    byteSize: bigint("byte_size", { mode: "number" }),
     externalUrl: text("external_url"),
     mimeType: text("mime_type"),
     verificationStatus: verificationStatusEnum("verification_status").notNull().default("pending"),
