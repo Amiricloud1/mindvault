@@ -69,6 +69,10 @@ export const resources = pgTable(
     listed: boolean("listed").notNull().default(false),
     onchainStatus: onchainStatusEnum("onchain_status").notNull().default("none"),
     onchainTxHash: text("onchain_tx_hash"),
+    // Retry state for the pending on-chain registration worker (#353).
+    retryCount: integer("retry_count").notNull().default(0),
+    nextRetryAt: timestamp("next_retry_at"),
+    lastErrorCode: text("last_error_code"),
     tags: jsonb("tags").$type<string[]>().notNull().default([]),
     createdAt: timestamp("created_at").defaultNow().notNull(),
   },
@@ -83,6 +87,11 @@ export const resources = pgTable(
     // Verification-status filters that aren't anchored to `listed` can't use the
     // composite catalog index, so they get their own (#285).
     verificationStatusIdx: index("idx_resources_verification_status").on(table.verificationStatus),
+    // Pending on-chain registrations are claimed by status + next_retry_at (#353).
+    onchainRetryIdx: index("idx_resources_onchain_retry").on(
+      table.onchainStatus,
+      table.nextRetryAt,
+    ),
   }),
 );
 
