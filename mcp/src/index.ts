@@ -156,6 +156,7 @@ import {
   UnknownToolError,
   requiredStringArray,
   validateToolArgs,
+  assertNoUnknownArguments,
   type ValidatedArgs,
 } from "./validation.js";
 import {
@@ -4811,6 +4812,11 @@ async function dispatchToolOutcome(
   const isDryRunCall =
     (name === "mindvault_publish" || name === "mindvault_buy") && rawRecord.dryRun === true;
 
+  // Dry runs and self-validating tools skip full validation (an incomplete
+  // preview must still run; batch items are checked by their own handler), but
+  // unknown keys are still rejected: a misspelled flag such as `dryrun` or
+  // `confirmMainnet` would otherwise be ignored on a real paid call (#432).
+  if (isDryRunCall || SELF_VALIDATING_TOOLS.has(name)) assertNoUnknownArguments(name, rawArgs);
   const args: ValidatedArgs =
     name in TOOL_ARGUMENT_SPECS && !isDryRunCall ? validateToolArgs(name, rawArgs) : {};
   const dryRunArgs = isDryRunCall ? (rawRecord as ValidatedArgs) : args;
