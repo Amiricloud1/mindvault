@@ -72,7 +72,7 @@ export function CreatorDashboard({
   onBulkPriceUpdate,
 }: Props) {
   const { status, data, error, retry } = useAsync<DashboardResource[]>(
-    () => fetchMyResources(apiKey),
+    (signal) => fetchMyResources(apiKey, signal),
     [apiKey],
   );
 

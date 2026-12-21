@@ -49,6 +49,7 @@ import {
 import { parsePayerFromXPayment } from "../lib/parseXPayment.js";
 import { dispatchResourcePurchasedEvent } from "../services/webhookService.js";
 import { normalizeUsdcAmount, usdcToStroops } from "../utils/usdc.js";
+import { assertSafeWebhookUrl, UrlGuardError } from "../lib/urlGuard.js";
 
 const router: RouterType = Router();
 
@@ -128,6 +129,17 @@ router.post(
       if (!parsed.success) {
         if (scopedKey) store.delete(scopedKey);
         res.status(400).json({ error: parsed.error.format() });
+        return;
+      }
+
+      try {
+        await assertSafeWebhookUrl(parsed.data.externalUrl, {
+          allowHttp: config.NODE_ENV !== "production",
+        });
+      } catch (err) {
+        if (!(err instanceof UrlGuardError)) throw err;
+        if (scopedKey) store.delete(scopedKey);
+        res.status(400).json({ error: err.message, code: err.code });
         return;
       }
 
@@ -801,7 +813,7 @@ router.post(
       .where(eq(resources.id, resourceId))
       .returning();
 
-    res.json({ id: updated.id, price: updated.price, status: "confirmed" });
+    res.json({ id: updated.id, price: updated.price, status: "confirmed", txHash });
   },
 );
 
@@ -890,7 +902,7 @@ router.post(
       .where(eq(resources.id, resourceId))
       .returning();
 
-    res.json({ id: updated.id, newCreator: updated.walletAddress, status: "confirmed" });
+    res.json({ id: updated.id, newCreator: updated.walletAddress, status: "confirmed", txHash });
   },
 );
 
