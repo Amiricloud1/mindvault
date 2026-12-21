@@ -352,6 +352,9 @@ export const TOOL_ARGUMENT_SPECS: Record<string, ToolArgumentSpec> = {
   mindvault_purchase_status: {
     idempotencyKey: { ...IDEMPOTENCY_KEY, required: true },
   },
+  mindvault_reconcile_purchases: {
+    repairLocal: { kind: "flag" },
+  },
   mindvault_export_receipts: {
     format: { kind: "enum", values: ["json", "csv", "ndjson"] },
     resourceId: { ...RESOURCE_ID, required: false },

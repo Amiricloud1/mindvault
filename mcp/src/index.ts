@@ -115,7 +115,13 @@ import {
   UnsubscribeRequestSchema,
   type TextResourceContents,
 } from "@modelcontextprotocol/sdk/types.js";
-import { purchaseHistoryTool, recordPurchase } from "./purchaseHistory.js";
+import { listPurchases, purchaseHistoryTool, recordPurchase } from "./purchaseHistory.js";
+import {
+  PURCHASE_RECONCILE_OUTPUT_SCHEMA,
+  reconcilePurchases,
+  type OnChainAnchorState,
+  type ServerPayment,
+} from "./purchaseReconcile.js";
 import { assertSpendPolicy, isVerifiedStatus, policyStatus } from "./spendPolicy.js";
 import {
   cancellableSleep,
@@ -4717,6 +4723,71 @@ const STATE_MUTATING_TOOLS = new Set([
 
 const stateMutex = new Mutex();
 
+/** Read the server's confirmed payment history for a buyer address (#431). */
+async function fetchBuyerPayments(address: string): Promise<ServerPayment[]> {
+  const res = await jsonFetch(`${BASE_URL}/buyers/${encodeURIComponent(address)}/payments`);
+  if (!res.ok || !Array.isArray(res.data)) {
+    throw new Error("Could not load buyer payment history from the MindVault server.");
+  }
+  return (res.data as Array<Record<string, unknown>>).map((p) => ({
+    id: String(p.id),
+    resourceId: String(p.resourceId),
+    amount: String(p.amount),
+    paidAt: String(p.paidAt ?? ""),
+    ...(typeof p.network === "string" ? { network: p.network } : {}),
+  }));
+}
+
+/**
+ * Look up the on-chain purchase receipt anchor for (resourceId, buyer) (#431).
+ *
+ * The registry reports a missing anchor as a contract error, which the dynamic
+ * client surfaces by throwing. Any other failure is "error" so it is not
+ * mistaken for a missing anchor.
+ */
+async function lookupPurchaseAnchor(resourceId: string, buyer: string): Promise<OnChainAnchorState> {
+  if (_isMock()) return "error";
+  try {
+    const client = await DynamicContractClient.from({
+      contractId: REGISTRY_CONTRACT_ID,
+      rpcUrl: SOROBAN_RPC_URL,
+      networkPassphrase: REGISTRY_NETWORK_PASSPHRASE,
+    });
+    const tx = await (client as any).get_purchase_receipt({ resource_id: resourceId, buyer });
+    return tx.result ? "anchored" : "missing";
+  } catch (err) {
+    return /Error\(Contract, #\d+\)/.test(safeErrorMessage(err)) ? "missing" : "error";
+  }
+}
+
+/** `mindvault_reconcile_purchases` — compare local, server and on-chain receipts (#431). */
+async function reconcilePurchasesTool(repairLocal: boolean): Promise<ToolOutcome> {
+  const wallet = currentWallet();
+  if (!wallet?.publicKey) {
+    throw new Error("No active wallet profile. Run mindvault_setup_wallet first.");
+  }
+  const profile = activeProfileName;
+  const report = await reconcilePurchases(
+    {
+      buyer: wallet.publicKey,
+      localReceipts: listPurchases({ profile }),
+      serverPayments: await fetchBuyerPayments(wallet.publicKey),
+      lookupAnchor: lookupPurchaseAnchor,
+      repairLocal,
+      withStateLock: (fn) => stateMutex.runExclusive(() => withStateFileLock(STATE_LOCK_FILE, fn)),
+      recordLocal: (receipt) => {
+        recordPurchase(receipt);
+      },
+      readLocalReceipts: () => listPurchases({ profile }),
+    },
+    profile,
+  );
+  return {
+    text: `${report.message} ${report.next}`,
+    structured: report as unknown as Record<string, unknown>,
+  };
+}
+
 async function dispatchToolOutcome(
   name: string,
   rawArgs: unknown,
@@ -4944,6 +5015,8 @@ async function dispatchToolOutcome(
         return purchaseHistoryTool(rawRecord);
       case "mindvault_purchase_status":
         return lookupPurchaseStatus(activeProfileName, requiredString(args, "idempotencyKey"));
+      case "mindvault_reconcile_purchases":
+        return reconcilePurchasesTool(args.repairLocal === true);
       case "mindvault_export_receipts":
         return exportReceiptsToolWithTimeout(
           rawRecord,
