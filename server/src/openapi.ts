@@ -442,6 +442,42 @@ export const openApiSpec = {
     },
 
     // ── Publishers ──────────────────────────────────────────────────────────
+    "/publishers/challenge": {
+      get: {
+        tags: ["Publishers"],
+        summary: "Issue a Stellar wallet ownership challenge",
+        operationId: "getPublisherWalletChallenge",
+        parameters: [
+          {
+            name: "walletAddress",
+            in: "query",
+            required: true,
+            schema: { type: "string" },
+            description: "Stellar wallet address to verify",
+          },
+        ],
+        responses: {
+          "200": {
+            description: "Challenge issued",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    challenge: { type: "string" },
+                    expiresAt: { type: "string", format: "date-time" },
+                  },
+                },
+              },
+            },
+          },
+          "400": {
+            description: "Invalid wallet address",
+            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
+          },
+        },
+      },
+    },
     "/publishers": {
       post: {
         tags: ["Publishers"],
