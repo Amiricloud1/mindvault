@@ -436,6 +436,14 @@ pub const METHOD_SCHEMA: &[(&str, &str)] = &[
     ("extend_resources_ttl_many", "—"),
     ("extend_registry_instance_ttl", "—"),
     ("extend_index_ttl_range", "—"),
+    // ── WASM upgrade lifecycle (#395) ─────────────────────────────────────
+    ("propose_wasm_upgrade", "admin"),
+    (
+        "execute_wasm_upgrade",
+        "admin (dual-admin for emergency bypass)",
+    ),
+    ("cancel_wasm_upgrade", "admin or recovery_admin"),
+    ("pending_wasm_upgrade", "—"),
 ];
 
 /// Canonical list of every error code this contract can return, paired with
@@ -531,6 +539,8 @@ pub const ERROR_SCHEMA: &[(u32, &str, &str)] = &[
     (63, "ApprovalNotFound", "The signer has no approval on this admin proposal to revoke."),
     (64, "ThresholdNotMet", "The admin proposal has fewer valid approvals than the governance threshold."),
     (65, "MultisigRequired", "A gated admin action was called directly while governance is enabled; use `propose_admin_action`."),
+    (55, "UpgradeTimelockActive", "`execute_wasm_upgrade` was called before `executable_at` has been reached; wait for the timelock window to pass."),
+    (56, "NoUpgradePending", "`cancel_wasm_upgrade` or `execute_wasm_upgrade` was called but no upgrade proposal is currently pending."),
 ];
 
 /// Canonical list of every event topic this contract emits, paired with a
@@ -686,6 +696,18 @@ pub const EVENT_SCHEMA: &[(&str, &str)] = &[
     (
         "txfrterms",
         "TransferWithTermsEvent { id, previous_owner, new_owner, terms_hash, attestation_reset }",
+    ),
+    (
+        "upgprop",
+        "WasmUpgradeProposed { wasm_hash, proposed_at, executable_at, proposer }",
+    ),
+    (
+        "upgcancel",
+        "WasmUpgradeCancelled { wasm_hash, proposed_at, cancelled_by }",
+    ),
+    (
+        "upgexec",
+        "WasmUpgradeExecuted { wasm_hash, proposed_at, executed_by, executed_at }",
     ),
 ];
 
@@ -1276,43 +1298,65 @@ pub enum AuxKey {
     /// Anchor for a bundle settlement, keyed by its `receipt_id`. Value type:
     /// `bundle::BundlePayment`.
     BundlePayment(String),
+    /// A pending WASM upgrade proposal. Value type: `PendingWasmUpgrade`.
+    /// Written by `propose_wasm_upgrade`, cleared by `cancel_wasm_upgrade` or
+    /// `execute_wasm_upgrade`. Only one proposal is active at a time.
+    PendingUpgrade,
 }
 
-/// Payload of the `regpermt` event emitted by `register_with_permit`. Records
-/// which creator authorised the registration, which relayer submitted it, and
-/// the permit nonce it consumed.
+/// Minimum timelock delay (in ledgers) between proposing and executing a WASM
+/// upgrade. At ~5 s per ledger this is roughly 24 hours, giving observers a
+/// window to inspect the new bytecode before it activates.
+pub const WASM_UPGRADE_MIN_DELAY_LEDGERS: u32 = DAY_IN_LEDGERS;
+
+/// A pending on-chain WASM upgrade proposal created by `propose_wasm_upgrade`.
+///
+/// Only one proposal is live at a time (stored under [`AuxKey::PendingUpgrade`]).
+/// `execute_wasm_upgrade` may be called only after `executable_at` has been
+/// reached; `cancel_wasm_upgrade` clears it at any time.
 #[contracttype]
 #[derive(Clone, Debug, PartialEq)]
-pub struct PermitRegistered {
-    pub creator: Address,
-    pub relayer: Address,
-    pub nonce: u64,
-    /// Migration window state (`MigrationState`). Absent until `begin_migration`.
-    MigrationState,
-    /// Reentrancy lock for guarded payment, refund and lease entry points (#398).
-    /// Lives in temporary storage and exists only for the duration of one call.
-    /// Value type: `bool`.
-    ReentrancyLock,
+pub struct PendingWasmUpgrade {
+    /// SHA-256 hash of the new WASM bytecode, as supplied by the proposer.
+    pub wasm_hash: BytesN<32>,
+    /// Ledger sequence at which the proposal was created.
+    pub proposed_at: u32,
+    /// Earliest ledger sequence at which `execute_wasm_upgrade` may succeed.
+    /// Set to `proposed_at + WASM_UPGRADE_MIN_DELAY_LEDGERS` on a normal
+    /// proposal, or to `proposed_at` for an emergency bypass that has received
+    /// dual-admin authorization.
+    pub executable_at: u32,
+    /// Address that created the proposal.
+    pub proposer: Address,
 }
 
-/// Sibling key enum for the multi-asset payment allowlist (#396). Kept out of
-/// [`DataKey`], which is already at the contract-spec variant limit.
+/// Structured payload emitted by `propose_wasm_upgrade` (topic `upgprop`).
 #[contracttype]
-#[derive(Clone)]
-pub enum AssetKey {
-    /// Admin-managed allowlist of Stellar Asset Contract addresses accepted
-    /// beyond the default USDC. Instance storage. Value type: `Vec<Address>`.
-    SupportedAssets,
-    /// Settlement asset configured for a resource. Absent means default USDC.
-    /// Value type: `Address`.
-    ResourceAsset(String),
-    /// Settlement asset recorded on a payment receipt. Absent means default USDC.
-    /// Value type: `Address`.
-    PaymentAsset(String),
-    /// Pull-claimable settlement balance for `(recipient, asset)`; `None` asset is
-    /// default USDC. Accrued by `settle_payment`, drained by `claim_balance`.
-    /// Value type: `i128` (asset base units).
-    Claimable(Address, Option<Address>),
+#[derive(Clone, Debug, PartialEq)]
+pub struct WasmUpgradeProposed {
+    pub wasm_hash: BytesN<32>,
+    pub proposed_at: u32,
+    pub executable_at: u32,
+    pub proposer: Address,
+}
+
+/// Structured payload emitted by `cancel_wasm_upgrade` (topic `upgcancel`).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct WasmUpgradeCancelled {
+    pub wasm_hash: BytesN<32>,
+    pub proposed_at: u32,
+    pub cancelled_by: Address,
+}
+
+/// Structured payload emitted by `execute_wasm_upgrade` (topic `upgexec`).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct WasmUpgradeExecuted {
+    pub wasm_hash: BytesN<32>,
+    pub proposed_at: u32,
+    pub executed_by: Address,
+    pub executed_at: u32,
 }
 
 /// Payload of every role grant/revoke event (`addverif`/`rmverif`,
@@ -1890,6 +1934,11 @@ pub enum Error {
     /// A gated admin action was called directly while governance is enabled;
     /// it must go through `propose_admin_action`.
     MultisigRequired = 65,
+    /// `execute_wasm_upgrade` was called before the timelock window has elapsed.
+    UpgradeTimelockActive = 55,
+    /// `cancel_wasm_upgrade` or `execute_wasm_upgrade` was called but no
+    /// upgrade proposal is currently pending.
+    NoUpgradePending = 56,
 }
 
 mod admin_nomination_cancel;
@@ -7212,6 +7261,151 @@ impl VaultRegistry {
             },
         );
         Ok(())
+    }
+
+    // ── WASM upgrade lifecycle (#395) ─────────────────────────────────────
+
+    /// Propose a timelocked WASM upgrade.
+    ///
+    /// Stores a [`PendingWasmUpgrade`] entry with `executable_at` set to the
+    /// current ledger sequence plus [`WASM_UPGRADE_MIN_DELAY_LEDGERS`], giving
+    /// observers at least ~24 hours to inspect the new bytecode. Only the admin
+    /// may propose an upgrade; only one proposal is live at a time. Replaces an
+    /// existing pending proposal without error (last proposer wins). Emits
+    /// `upgprop`.
+    ///
+    /// For an emergency bypass that takes effect immediately (skipping the
+    /// timelock), call `execute_wasm_upgrade` with `emergency = true` after
+    /// the admin **and** recovery_admin have both authorised the call.
+    pub fn propose_wasm_upgrade(
+        env: Env,
+        admin: Address,
+        wasm_hash: BytesN<32>,
+    ) -> Result<(), Error> {
+        Self::require_current_admin(&env, &admin)?;
+        let now = env.ledger().sequence();
+        let executable_at = now.saturating_add(WASM_UPGRADE_MIN_DELAY_LEDGERS);
+        let proposal = PendingWasmUpgrade {
+            wasm_hash: wasm_hash.clone(),
+            proposed_at: now,
+            executable_at,
+            proposer: admin.clone(),
+        };
+        env.storage()
+            .instance()
+            .set(&AuxKey::PendingUpgrade, &proposal);
+        Self::bump_instance(&env);
+        env.events().publish(
+            (Symbol::new(&env, "upgprop"), admin.clone()),
+            WasmUpgradeProposed {
+                wasm_hash,
+                proposed_at: now,
+                executable_at,
+                proposer: admin,
+            },
+        );
+        Ok(())
+    }
+
+    /// Cancel the pending WASM upgrade proposal.
+    ///
+    /// Either the admin or the recovery_admin may cancel. Clears the pending
+    /// upgrade state and emits `upgcancel`. Returns `NoUpgradePending` when no
+    /// proposal exists.
+    pub fn cancel_wasm_upgrade(env: Env, canceller: Address) -> Result<(), Error> {
+        let proposal: PendingWasmUpgrade = env
+            .storage()
+            .instance()
+            .get(&AuxKey::PendingUpgrade)
+            .ok_or(Error::NoUpgradePending)?;
+
+        // Allow admin or recovery_admin to cancel.
+        let admin_opt: Option<Address> = env.storage().instance().get(&DataKey::Admin);
+        let recovery_opt: Option<Address> = env.storage().instance().get(&DataKey::RecoveryAdmin);
+        let is_admin = admin_opt.as_ref() == Some(&canceller);
+        let is_recovery = recovery_opt.as_ref() == Some(&canceller);
+        if !is_admin && !is_recovery {
+            return Err(Error::Unauthorized);
+        }
+        canceller.require_auth();
+
+        env.storage().instance().remove(&AuxKey::PendingUpgrade);
+        Self::bump_instance(&env);
+        env.events().publish(
+            (Symbol::new(&env, "upgcancel"), canceller.clone()),
+            WasmUpgradeCancelled {
+                wasm_hash: proposal.wasm_hash,
+                proposed_at: proposal.proposed_at,
+                cancelled_by: canceller,
+            },
+        );
+        Ok(())
+    }
+
+    /// Execute a pending WASM upgrade.
+    ///
+    /// Calls `update_current_contract_wasm` with the previously committed
+    /// `wasm_hash`, then clears the pending proposal and emits `upgexec`.
+    ///
+    /// Normal path (`emergency = false`): only the admin may execute; the call
+    /// reverts with `UpgradeTimelockActive` if the current ledger sequence is
+    /// less than `executable_at`.
+    ///
+    /// Emergency path (`emergency = true`): both admin **and** recovery_admin
+    /// must authorise the call, skipping the timelock. This is equivalent to a
+    /// 2-of-2 override and must be used sparingly.
+    pub fn execute_wasm_upgrade(
+        env: Env,
+        admin: Address,
+        emergency: bool,
+    ) -> Result<(), Error> {
+        let proposal: PendingWasmUpgrade = env
+            .storage()
+            .instance()
+            .get(&AuxKey::PendingUpgrade)
+            .ok_or(Error::NoUpgradePending)?;
+
+        Self::require_current_admin(&env, &admin)?;
+
+        if emergency {
+            // Emergency bypass requires recovery_admin to co-sign.
+            let recovery: Address = env
+                .storage()
+                .instance()
+                .get(&DataKey::RecoveryAdmin)
+                .ok_or(Error::RecoveryAdminNotSet)?;
+            recovery.require_auth();
+        } else {
+            // Normal path: enforce the timelock.
+            if env.ledger().sequence() < proposal.executable_at {
+                return Err(Error::UpgradeTimelockActive);
+            }
+        }
+
+        let now = env.ledger().sequence();
+        env.storage().instance().remove(&AuxKey::PendingUpgrade);
+        Self::bump_instance(&env);
+
+        // Emit the execution event before the actual upgrade so the event is
+        // recorded even if the host-level WASM swap produces a trap later.
+        env.events().publish(
+            (Symbol::new(&env, "upgexec"), admin.clone()),
+            WasmUpgradeExecuted {
+                wasm_hash: proposal.wasm_hash.clone(),
+                proposed_at: proposal.proposed_at,
+                executed_by: admin,
+                executed_at: now,
+            },
+        );
+
+        env.deployer()
+            .update_current_contract_wasm(proposal.wasm_hash);
+        Ok(())
+    }
+
+    /// Return the current pending upgrade proposal, if any.
+    pub fn pending_wasm_upgrade(env: Env) -> Option<PendingWasmUpgrade> {
+        env.storage().instance().get(&AuxKey::PendingUpgrade)
     }
 }
 
