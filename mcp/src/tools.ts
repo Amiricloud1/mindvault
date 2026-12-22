@@ -69,6 +69,7 @@ import {
   WALLET_SETUP_OUTPUT_SCHEMA,
 } from "./outputSchemas.js";
 import { PURCHASE_STATUS_OUTPUT_SCHEMA } from "./purchaseStatusLookup.js";
+import { PURCHASE_RECONCILE_OUTPUT_SCHEMA } from "./purchaseReconcile.js";
 import { RECEIPT_EXPORT_MAX_LIMIT, RECEIPT_EXPORT_OUTPUT_SCHEMA } from "./receipts.js";
 import {
   DEBUG_BUNDLE_DEFAULT_AUDIT_LINES,
@@ -2342,6 +2343,28 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     annotations: {
       title: "Purchase Status",
       readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+    },
+  },
+  {
+    name: "mindvault_reconcile_purchases",
+    description:
+      "Reconcile purchases for the active wallet across three sources: the local receipt store, the MindVault server buyer payment history, and on-chain purchase receipt anchors. Returns counts and exact item lists for matched, missingLocal, missingOnChain, amountMismatch, localOnly and on-chain lookup errors. Read-only by default; pass repairLocal: true to backfill local receipts for server-confirmed payments (idempotent, written under the state lock).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repairLocal: {
+          type: "boolean",
+          description: "Backfill local receipts for server-confirmed payments that are missing locally. Defaults to false.",
+          examples: [true],
+        },
+      },
+    },
+    outputSchema: PURCHASE_RECONCILE_OUTPUT_SCHEMA as unknown as Record<string, unknown>,
+    annotations: {
+      title: "Reconcile Purchases",
+      readOnlyHint: false,
       destructiveHint: false,
       idempotentHint: true,
     },
