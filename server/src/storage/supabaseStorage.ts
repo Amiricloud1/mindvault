@@ -2,6 +2,8 @@ import { Readable } from "node:stream";
 import type { ReadableStream as NodeWebReadableStream } from "node:stream/web";
 import { createClient } from "@supabase/supabase-js";
 import { config } from "../config.js";
+import { logger } from "../lib/logger.js";
+import { storageCleanupFailuresTotal } from "../lib/metrics.js";
 
 const supabase = createClient(config.SUPABASE_URL, config.SUPABASE_SERVICE_KEY);
 const bucket = config.SUPABASE_STORAGE_BUCKET;
@@ -191,4 +193,116 @@ export async function deleteFile(storagePath: string): Promise<void> {
   const { error } = await supabase.storage.from(bucket).remove([storagePath]);
 
   if (error) throw new Error(`Delete failed: ${error.message}`);
+}
+
+/**
+ * Best-effort storage cleanup used for compensating rollbacks and resource
+ * deletions. Failures are logged with the structured object key and counted
+ * via Prometheus so orphaned blobs can be tracked and reconciled.
+ */
+export async function deleteFileSafely(
+  storagePath: string,
+  context: { reason: string; resourceId?: string } = { reason: "unknown" },
+): Promise<boolean> {
+  try {
+    await deleteFile(storagePath);
+    return true;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    logger.error(
+      { storagePath, bucket, reason: context.reason, resourceId: context.resourceId, err: message },
+      "Storage cleanup failed",
+    );
+    storageCleanupFailuresTotal.inc({ reason: context.reason });
+    return false;
+  }
+}
+
+/**
+ * Run a publish step (upload + DB write) with compensating cleanup: if the
+ * callback throws after the object was uploaded, the blob is removed.
+ */
+export async function withCompensatingUpload<T>(
+  storagePath: string,
+  publish: () => Promise<T>,
+  context: { reason?: string; resourceId?: string } = {},
+): Promise<T> {
+  try {
+    return await publish();
+  } catch (err) {
+    await deleteFileSafely(storagePath, {
+      reason: context.reason ?? "publish_failed",
+      resourceId: context.resourceId,
+    });
+    throw err;
+  }
+}
+
+export interface StorageObjectInfo {
+  name: string;
+  path: string;
+}
+
+/**
+ * List every object in the storage bucket (recursively) so reconciliation can
+ * compare against referenced `resources` rows.
+ */
+export async function listAllStorageObjects(prefix = ""): Promise<StorageObjectInfo[]> {
+  const results: StorageObjectInfo[] = [];
+  const pageSize = 1000;
+  let offset = 0;
+
+  for (;;) {
+    const { data, error } = await supabase.storage.from(bucket).list(prefix, {
+      limit: pageSize,
+      offset,
+      sortBy: { column: "name", order: "asc" },
+    });
+
+    if (error) throw new Error(`List failed: ${error.message}`);
+    if (!data || data.length === 0) break;
+
+    for (const entry of data) {
+      const fullPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+      // Supabase returns folder placeholders with null id/metadata.
+      const isFolder = !entry.id && !entry.metadata;
+      if (isFolder) {
+        const nested = await listAllStorageObjects(fullPath);
+        results.push(...nested);
+      } else {
+        results.push({ name: entry.name, path: fullPath });
+      }
+    }
+
+    if (data.length < pageSize) break;
+    offset += pageSize;
+  }
+
+  return results;
+}
+
+/**
+ * Periodic reconciliation: detect storage blobs not referenced by any
+ * `resources` row and delete them. Returns the list of orphaned paths found.
+ */
+export async function reconcileOrphanedBlobs(
+  referencedPaths: Set<string>,
+  options: { dryRun?: boolean } = {},
+): Promise<string[]> {
+  const objects = await listAllStorageObjects();
+  const orphans: string[] = [];
+
+  for (const object of objects) {
+    if (referencedPaths.has(object.path)) continue;
+    orphans.push(object.path);
+    if (!options.dryRun) {
+      await deleteFileSafely(object.path, { reason: "orphan_reconcile" });
+    }
+  }
+
+  if (orphans.length > 0) {
+    logger.warn({ count: orphans.length, dryRun: !!options.dryRun }, "Orphaned storage blobs detected");
+  }
+
+  return orphans;
 }

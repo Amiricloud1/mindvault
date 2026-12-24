@@ -36,17 +36,65 @@ function buildAllowedResult(
 /**
  * In-process sliding-window log. Each accepted request records a timestamp;
  * only events within the last `windowMs` count toward the limit.
+ *
+ * Bounded to prevent memory exhaustion under DDoS: expired keys are pruned
+ * periodically and a hard cap on tracked keys is enforced.
  */
 export class MemorySlidingWindowStore implements RateLimitStore {
   private readonly entries = new Map<string, number[]>();
   private readonly now: () => number;
+  private readonly maxKeys: number;
+  private readonly pruneIntervalMs: number;
+  private lastPruneAt: number;
 
-  constructor(now: () => number = () => Date.now()) {
+  constructor(
+    now: () => number = () => Date.now(),
+    options: { maxKeys?: number; pruneIntervalMs?: number } = {},
+  ) {
     this.now = now;
+    this.maxKeys = options.maxKeys ?? 10_000;
+    this.pruneIntervalMs = options.pruneIntervalMs ?? 60_000;
+    this.lastPruneAt = this.now();
+  }
+
+  private pruneExpired(now: number): void {
+    if (now - this.lastPruneAt < this.pruneIntervalMs) {
+      return;
+    }
+    this.lastPruneAt = now;
+    for (const [key, timestamps] of this.entries) {
+      const newest = timestamps[timestamps.length - 1];
+      if (newest === undefined || newest <= now - this.pruneIntervalMs) {
+        // Drop keys whose newest event is older than the prune interval; they
+        // are stale for any reasonable window and would otherwise leak.
+        const active = timestamps.filter((t) => t > now - this.pruneIntervalMs);
+        if (active.length === 0) {
+          this.entries.delete(key);
+        } else {
+          this.entries.set(key, active);
+        }
+      }
+    }
+  }
+
+  private enforceCap(): void {
+    if (this.entries.size <= this.maxKeys) {
+      return;
+    }
+    // Evict oldest-inserted keys first (Map preserves insertion order).
+    const overflow = this.entries.size - this.maxKeys;
+    let removed = 0;
+    for (const key of this.entries.keys()) {
+      this.entries.delete(key);
+      if (++removed >= overflow) {
+        break;
+      }
+    }
   }
 
   async consume(key: string, limit: number, windowMs: number): Promise<RateLimitConsumeResult> {
     const now = this.now();
+    this.pruneExpired(now);
     const windowStart = now - windowMs;
     const active = (this.entries.get(key) ?? []).filter((timestamp) => timestamp > windowStart);
 
@@ -57,6 +105,7 @@ export class MemorySlidingWindowStore implements RateLimitStore {
 
     active.push(now);
     this.entries.set(key, active);
+    this.enforceCap();
     return buildAllowedResult(limit, active.length, now, windowMs);
   }
 
@@ -139,5 +188,80 @@ export class RedisSlidingWindowStore implements RateLimitStore {
     if (this.client?.isOpen) {
       await this.client.quit();
     }
+  }
+}
+
+/**
+ * Circuit-broken wrapper that prefers Redis but falls back to a bounded
+ * in-memory store when Redis is unreachable. Emits degraded readiness metrics
+ * via the optional `onDegraded` callback.
+ */
+export class FallbackRateLimitStore implements RateLimitStore {
+  private readonly memory: MemorySlidingWindowStore;
+  private readonly redis: RedisSlidingWindowStore | null;
+  private readonly failureThreshold: number;
+  private readonly cooldownMs: number;
+  private consecutiveFailures = 0;
+  private circuitOpenUntil = 0;
+  private degraded = false;
+
+  constructor(
+    redisUrl: string | undefined,
+    options: {
+      now?: () => number;
+      maxKeys?: number;
+      pruneIntervalMs?: number;
+      failureThreshold?: number;
+      cooldownMs?: number;
+      onDegraded?: (degraded: boolean) => void;
+    } = {},
+  ) {
+    this.memory = new MemorySlidingWindowStore(options.now, {
+      maxKeys: options.maxKeys,
+      pruneIntervalMs: options.pruneIntervalMs,
+    });
+    this.redis = redisUrl ? new RedisSlidingWindowStore(redisUrl) : null;
+    this.failureThreshold = options.failureThreshold ?? 3;
+    this.cooldownMs = options.cooldownMs ?? 30_000;
+    this.onDegraded = options.onDegraded;
+  }
+
+  private readonly onDegraded?: (degraded: boolean) => void;
+
+  private setDegraded(value: boolean): void {
+    if (this.degraded === value) {
+      return;
+    }
+    this.degraded = value;
+    this.onDegraded?.(value);
+  }
+
+  async consume(key: string, limit: number, windowMs: number): Promise<RateLimitConsumeResult> {
+    if (!this.redis) {
+      return this.memory.consume(key, limit, windowMs);
+    }
+
+    const now = Date.now();
+    if (now < this.circuitOpenUntil) {
+      return this.memory.consume(key, limit, windowMs);
+    }
+
+    try {
+      const result = await this.redis.consume(key, limit, windowMs);
+      this.consecutiveFailures = 0;
+      this.setDegraded(false);
+      return result;
+    } catch {
+      this.consecutiveFailures += 1;
+      if (this.consecutiveFailures >= this.failureThreshold) {
+        this.circuitOpenUntil = now + this.cooldownMs;
+        this.setDegraded(true);
+      }
+      return this.memory.consume(key, limit, windowMs);
+    }
+  }
+
+  async close(): Promise<void> {
+    await this.redis?.close();
   }
 }

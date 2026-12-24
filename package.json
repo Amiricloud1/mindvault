@@ -27,6 +27,7 @@
     "test:scripts": "node --test scripts/*.test.mjs",
     "test": "pnpm run build:registry-client && pnpm --filter @mindvault/registry-client test && pnpm --filter @mindvault/server test && pnpm --filter @mindvault/web test && pnpm --filter @mindvault/mcp test",
     "prepare": "husky",
+    "contract:wasm:size": "node scripts/check-wasm-size.mjs",
     "contract:footprint:check": "node scripts/refresh-storage-footprint.mjs --check",
     "contract:footprint:refresh": "node scripts/refresh-storage-footprint.mjs --write"
   },
@@ -40,18 +41,18 @@
     ]
   },
   "devDependencies": {
-    "@commitlint/cli": "^21.2.4",
-    "@commitlint/config-conventional": "^21.2.4",
+    "@commitlint/cli": "^21.3.0",
+    "@commitlint/config-conventional": "^21.3.0",
     "@types/supertest": "^6.0.3",
-    "@typescript-eslint/eslint-plugin": "^8.73.0",
-    "@typescript-eslint/parser": "^8.73.0",
+    "@typescript-eslint/eslint-plugin": "^8.76.0",
+    "@typescript-eslint/parser": "^8.76.0",
     "eslint": "^8.57.1",
     "eslint-config-prettier": "^9.1.2",
     "eslint-plugin-prettier": "^5.5.7",
     "husky": "^9.1.7",
-    "lint-staged": "^17.6.1",
+    "lint-staged": "^17.7.0",
     "markdown-link-check": "^3.15.0",
-    "prettier": "^3.10.1",
+    "prettier": "^3.10.3",
     "supertest": "^6.3.4"
   },
   "keywords": [
