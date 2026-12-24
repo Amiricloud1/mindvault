@@ -1,9 +1,10 @@
-import React, { useMemo, useState, useCallback } from "react";
+import React, { useMemo, useState, useCallback, useEffect, useRef } from "react";
 import { useAsync } from "../hooks/useAsync.js";
 import { ErrorBanner } from "./ErrorBanner.js";
 import { ResourceGridSkeleton } from "./ResourceCardSkeleton.js";
 import { ExplorerLink } from "./ExplorerLink.js";
 import { fetchMyResources, batchSetPrice } from "../api/resources.js";
+import { maskApiKey, copySecretWithAutoClear } from "../lib/apiKeyStorage.js";
 
 export interface DashboardResource {
   id: string;
@@ -72,7 +73,7 @@ export function CreatorDashboard({
   onBulkPriceUpdate,
 }: Props) {
   const { status, data, error, retry } = useAsync<DashboardResource[]>(
-    () => fetchMyResources(apiKey),
+    (signal) => fetchMyResources(apiKey, signal),
     [apiKey],
   );
 
@@ -82,6 +83,21 @@ export function CreatorDashboard({
   const [bulkStatus, setBulkStatus] = useState<"idle" | "submitting" | "done" | "error">("idle");
   const [bulkResult, setBulkResult] = useState<BulkPriceResult | null>(null);
   const [bulkError, setBulkError] = useState<string | null>(null);
+  const [apiKeyRevealed, setApiKeyRevealed] = useState(false);
+  const [copiedNotice, setCopiedNotice] = useState(false);
+  const cancelClipboardClearRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      cancelClipboardClearRef.current?.();
+    };
+  }, []);
+
+  const handleCopyApiKey = useCallback(async () => {
+    cancelClipboardClearRef.current?.();
+    cancelClipboardClearRef.current = await copySecretWithAutoClear(apiKey, 30_000);
+    setCopiedNotice(true);
+  }, [apiKey]);
 
   const resources = data ?? [];
   const isLoading = status === "idle" || status === "loading";
@@ -175,6 +191,52 @@ export function CreatorDashboard({
 
   return (
     <div className="space-y-6">
+      {/* Publisher API key security banner (#378) */}
+      <div
+        role="region"
+        aria-label="Publisher API key security"
+        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-gray-200 bg-gray-50 px-4 py-3 text-xs dark:border-gray-700 dark:bg-gray-800/60"
+      >
+        <div className="space-y-0.5">
+          <div className="flex items-center gap-2">
+            <span className="font-medium text-gray-700 dark:text-gray-200">Publisher API Key:</span>
+            <code
+              data-testid="creator-api-key-value"
+              className="rounded bg-white px-2 py-0.5 font-mono text-gray-800 dark:bg-gray-900 dark:text-gray-200"
+            >
+              {apiKeyRevealed ? apiKey : maskApiKey(apiKey)}
+            </code>
+          </div>
+          <p className="text-gray-500 dark:text-gray-400">
+            Session-only credential — kept in memory and never persisted to localStorage without
+            explicit opt-in.
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setApiKeyRevealed((prev) => !prev)}
+            aria-label={apiKeyRevealed ? "Hide API key" : "Reveal API key"}
+            className="rounded-lg border border-gray-300 bg-white px-2.5 py-1 font-medium text-gray-700 hover:bg-gray-100 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200 dark:hover:bg-gray-600"
+          >
+            {apiKeyRevealed ? "Hide" : "Reveal"}
+          </button>
+          <button
+            type="button"
+            onClick={handleCopyApiKey}
+            aria-label="Copy API key"
+            className="rounded-lg border border-gray-300 bg-white px-2.5 py-1 font-medium text-gray-700 hover:bg-gray-100 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200 dark:hover:bg-gray-600"
+          >
+            Copy
+          </button>
+          {copiedNotice && (
+            <span role="status" className="text-green-700 dark:text-green-400">
+              Copied — clipboard auto-clears in 30s
+            </span>
+          )}
+        </div>
+      </div>
+
       {/* Summary row */}
       <div className="grid gap-4 sm:grid-cols-4">
         <SummaryStat label="Total resources" value={summary.total} />

@@ -10,16 +10,80 @@ import { getResource } from "../services/registryClient.js";
 import { getOnChainPrice, normalizeUsdcPrice } from "../lib/stellarRegistry.js";
 import { stroopsToUsdc } from "../utils/usdc.js";
 
-// Cache middleware instances by resource ID to avoid re-creating on every request
-const middlewareCache = new Map<
-  string,
-  { mw: ReturnType<typeof paymentMiddleware>; expiresAt: number }
->();
+interface CacheEntry {
+  mw: ReturnType<typeof paymentMiddleware>;
+  expiresAt: number;
+  resourceId: string;
+}
+
 const CACHE_TTL_MS = 60_000; // 1 minute
+const CACHE_MAX_ENTRIES = 500;
+
+// Bounded LRU/TTL cache of middleware instances keyed by (resourceId, price, creatorWallet).
+// Map preserves insertion order, so the first key is the least-recently-used entry.
+const middlewareCache = new Map<string, CacheEntry>();
+
+let cacheHits = 0;
+let cacheMisses = 0;
+let cacheEvictions = 0;
+
+/** Snapshot of paywall cache counters for metrics exposure. */
+export function getPaywallCacheStats(): {
+  hits: number;
+  misses: number;
+  evictions: number;
+  size: number;
+} {
+  return {
+    hits: cacheHits,
+    misses: cacheMisses,
+    evictions: cacheEvictions,
+    size: middlewareCache.size,
+  };
+}
+
+/**
+ * Proactively invalidate all cached middleware entries for a resource.
+ * Call after price, ownership, or listing mutations so the next request
+ * rebuilds the paywall immediately instead of waiting for the TTL.
+ */
+export function invalidatePaywallCache(resourceId: string): void {
+  for (const [key, entry] of middlewareCache) {
+    if (entry.resourceId === resourceId) {
+      middlewareCache.delete(key);
+    }
+  }
+}
 
 /** Test helper — clear cached payment middleware instances between test cases. */
 export function __resetDynamicPaywallCache(): void {
   middlewareCache.clear();
+  cacheHits = 0;
+  cacheMisses = 0;
+  cacheEvictions = 0;
+}
+
+function evictIfNeeded(): void {
+  while (middlewareCache.size >= CACHE_MAX_ENTRIES) {
+    const oldestKey = middlewareCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    middlewareCache.delete(oldestKey);
+    cacheEvictions++;
+  }
+}
+
+/**
+ * Detect a circuit-breaker open error surfaced by registryClient so the
+ * paywall can fail fast with 503 + Retry-After instead of a generic error.
+ */
+function getCircuitRetryAfterMs(err: unknown): number | null {
+  if (!err || typeof err !== "object") return null;
+  const e = err as { code?: string; retryAfterMs?: number; cause?: unknown };
+  if (e.code === "CIRCUIT_OPEN" && typeof e.retryAfterMs === "number") {
+    return e.retryAfterMs;
+  }
+  if (e.cause) return getCircuitRetryAfterMs(e.cause);
+  return null;
 }
 
 export async function dynamicPaywall(req: Request, res: Response, next: NextFunction) {
@@ -57,6 +121,18 @@ export async function dynamicPaywall(req: Request, res: Response, next: NextFunc
     onChainPrice = onChain.price;
     onChainCreator = onChain.creator;
   } catch (err) {
+    const retryAfterMs = getCircuitRetryAfterMs(err);
+    if (retryAfterMs !== null) {
+      const retryAfterSec = Math.max(1, Math.ceil(retryAfterMs / 1000));
+      res.setHeader("Retry-After", String(retryAfterSec));
+      res.status(503).json({
+        error: "circuit_open",
+        message: "Upstream registry temporarily unavailable. Please retry shortly.",
+        resourceId,
+        retryAfterSeconds: retryAfterSec,
+      });
+      return;
+    }
     const message = err instanceof Error ? err.message : String(err);
     const cause =
       err instanceof Error && err.cause instanceof Error ? err.cause.message : undefined;
@@ -113,6 +189,18 @@ export async function dynamicPaywall(req: Request, res: Response, next: NextFunc
         finalPrice = onchainPriceUsdc;
       }
     } catch (error) {
+      const retryAfterMs = getCircuitRetryAfterMs(error);
+      if (retryAfterMs !== null) {
+        const retryAfterSec = Math.max(1, Math.ceil(retryAfterMs / 1000));
+        res.setHeader("Retry-After", String(retryAfterSec));
+        res.status(503).json({
+          error: "circuit_open",
+          message: "Upstream registry temporarily unavailable. Please retry shortly.",
+          resourceId,
+          retryAfterSeconds: retryAfterSec,
+        });
+        return;
+      }
       getLogger().warn(
         { event: "paywall_onchain_price_fallback", resourceId, err: error },
         "failed to fetch on-chain price; using database price",
@@ -121,11 +209,20 @@ export async function dynamicPaywall(req: Request, res: Response, next: NextFunc
     }
   }
 
-  // Check cache with final price as part of cache key
-  const cacheKey = `${resourceId}:${finalPrice}`;
+  // Check cache keyed by (resourceId, price, creatorWallet)
+  const cacheKey = `${resourceId}:${finalPrice}:${resource.walletAddress}`;
   const cached = middlewareCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
+    cacheHits++;
+    // Refresh LRU position by re-inserting at the end
+    middlewareCache.delete(cacheKey);
+    middlewareCache.set(cacheKey, cached);
     return cached.mw(req, res, next);
+  }
+  cacheMisses++;
+  if (cached) {
+    // Expired entry — drop it before rebuilding
+    middlewareCache.delete(cacheKey);
   }
 
   // Build route config for this specific resource
@@ -144,10 +241,14 @@ export async function dynamicPaywall(req: Request, res: Response, next: NextFunc
 
   const mw = paymentMiddleware(routes, sharedX402ResourceServer);
 
+  // Enforce the entry cap before inserting the new middleware
+  evictIfNeeded();
+
   // Cache it with the final price key
   middlewareCache.set(cacheKey, {
     mw,
     expiresAt: Date.now() + CACHE_TTL_MS,
+    resourceId,
   });
 
   return mw(req, res, next);

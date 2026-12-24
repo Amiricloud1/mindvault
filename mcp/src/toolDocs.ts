@@ -104,6 +104,7 @@ export function groupOf(name: string): string {
       "mindvault_purchase_history",
       "mindvault_purchase_status",
       "mindvault_export_receipts",
+      "mindvault_reconcile_purchases",
     ].includes(name)
   )
     return "Receipts";

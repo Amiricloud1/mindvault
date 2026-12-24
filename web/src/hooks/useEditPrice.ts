@@ -10,9 +10,11 @@ export function useEditPrice(resourceId: string, apiKey: string) {
   const [newPrice, setNewPrice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [networkWarning, setNetworkWarning] = useState<string | null>(null);
+  const [txHash, setTxHash] = useState<string | null>(null);
 
   async function editPrice(price: string) {
     setError(null);
+    setTxHash(null);
     setNetworkWarning(null);
     try {
       // Step 1 — fetch unsigned XDR from the server
@@ -56,6 +58,7 @@ export function useEditPrice(resourceId: string, apiKey: string) {
       setStatus("submitting");
       const updated = await submitSetPrice(resourceId, signedXdr, price, apiKey);
       setNewPrice(updated.price);
+      setTxHash(updated.txHash ?? null);
       setStatus("confirmed");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unknown error");
@@ -63,5 +66,5 @@ export function useEditPrice(resourceId: string, apiKey: string) {
     }
   }
 
-  return { status, newPrice, error, networkWarning, editPrice };
+  return { status, newPrice, error, networkWarning, txHash, editPrice };
 }

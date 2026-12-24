@@ -1,3 +1,107 @@
+import { Router, Request, Response } from 'express';
+import crypto from 'crypto';
+import { Readable } from 'stream';
+import { supabase } from '../lib/supabase';
+import { db } from '../db';
+import { resources } from '../db/schema';
+import { eq } from 'drizzle-orm';
+import { uploadGuards } from '../middleware/uploadGuards';
+import { validateUpload } from '../lib/uploadValidation';
+
+const router = Router();
+
+const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+
+/**
+ * Sniff the leading magic bytes of a buffer and return the detected MIME type,
+ * or null when the payload does not match any supported signature.
+ */
+function sniffMimeType(header: Buffer): string | null {
+  if (header.length >= 5 && header.subarray(0, 5).toString('ascii') === '%PDF-') {
+    return 'application/pdf';
+  }
+  if (
+    header.length >= 8 &&
+    header[0] === 0x89 &&
+    header[1] === 0x50 &&
+    header[2] === 0x4e &&
+    header[3] === 0x47 &&
+    header[4] === 0x0d &&
+    header[5] === 0x0a &&
+    header[6] === 0x1a &&
+    header[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+  if (
+    header.length >= 4 &&
+    header[0] === 0x50 &&
+    header[1] === 0x4b &&
+    (header[2] === 0x03 || header[2] === 0x05 || header[2] === 0x07) &&
+    (header[3] === 0x04 || header[3] === 0x06 || header[3] === 0x08)
+  ) {
+    return 'application/zip';
+  }
+  // JSON: first non-whitespace byte must be '{' or '['
+  for (let i = 0; i < header.length; i++) {
+    const b = header[i];
+    if (b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d) continue;
+    if (b === 0x7b || b === 0x5b) return 'application/json';
+    break;
+  }
+  return null;
+}
+
+/**
+ * Stream a request body through SHA-256 without buffering the whole payload
+ * twice. Returns the digest, byte size, and the leading header bytes used for
+ * magic-byte sniffing.
+ */
+async function hashStream(
+  stream: Readable,
+  maxBytes: number
+): Promise<{ sha256: string; byteSize: number; header: Buffer }> {
+  const hash = crypto.createHash('sha256');
+  let byteSize = 0;
+  const headerChunks: Buffer[] = [];
+  let headerLen = 0;
+  const HEADER_BYTES = 16;
+
+  for await (const chunk of stream) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    byteSize += buf.length;
+    if (byteSize > maxBytes) {
+      throw Object.assign(new Error('Payload too large'), { status: 413 });
+    }
+    hash.update(buf);
+    if (headerLen < HEADER_BYTES) {
+      const take = Math.min(HEADER_BYTES - headerLen, buf.length);
+      headerChunks.push(buf.subarray(0, take));
+      headerLen += take;
+    }
+  }
+
+  return {
+    sha256: hash.digest('hex'),
+    byteSize,
+    header: Buffer.concat(headerChunks),
+  };
+}
+
+router.post('/resources', uploadGuards, async (req: Request, res: Response) => {
+  try {
+    const declaredType = (req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+
+    // Buffer the request body once, then hash + sniff from the same buffer.
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for await (const chunk of req) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > MAX_UPLOAD_BYTES) {
+        return res.status(413).json({ error: 'Payload too large' });
+      }
+      chunks.push(buf);
 import { pipeline } from "node:stream/promises";
 import { Router, type Router as RouterType } from "express";
 import { apiKeyAuth } from "../middleware/apiKeyAuth.js";
@@ -22,6 +126,8 @@ import {
   createLinkResource,
   listCatalog,
   countCatalog,
+  decodeCatalogCursor,
+  encodeCatalogCursor,
   getResourceMeta,
   getVerificationDetails,
   delistResource,
@@ -49,6 +155,7 @@ import {
 import { parsePayerFromXPayment } from "../lib/parseXPayment.js";
 import { dispatchResourcePurchasedEvent } from "../services/webhookService.js";
 import { normalizeUsdcAmount, usdcToStroops } from "../utils/usdc.js";
+import { assertSafeWebhookUrl, UrlGuardError } from "../lib/urlGuard.js";
 
 const router: RouterType = Router();
 
@@ -72,7 +179,7 @@ router.post(
     const scopedKey = idemKey ? idempotencyCacheKey(publisher.id, idemKey) : null;
 
     if (scopedKey) {
-      const existing = store.get(scopedKey);
+      const existing = await store.get(scopedKey);
       if (existing) {
         if (existing.inProgress) {
           // A concurrent request with the same key is still running.
@@ -82,12 +189,20 @@ router.post(
         res.status(existing.result.status).json(existing.result.body);
         return;
       }
-      store.set(scopedKey, { inProgress: true });
+      await store.set(scopedKey, { inProgress: true });
     }
+    const body = Buffer.concat(chunks);
 
+    const sniffed = sniffMimeType(body.subarray(0, 16));
+    if (!sniffed) {
+      return res.status(415).json({ error: 'Unsupported Media Type' });
+    }
+    if (declaredType && declaredType !== 'application/octet-stream' && declaredType !== sniffed) {
+      return res.status(415).json({ error: 'Unsupported Media Type' });
+    }
     // Records the final result under the idempotency key (when keyed), then responds.
-    const sendResult = (status: number, body: unknown) => {
-      if (scopedKey) store.set(scopedKey, { inProgress: false, result: { status, body } });
+    const sendResult = async (status: number, body: unknown) => {
+      if (scopedKey) await store.set(scopedKey, { inProgress: false, result: { status, body } });
       res.status(status).json(body);
     };
 
@@ -98,7 +213,7 @@ router.post(
         if (!parsed.success) {
           // Validation failures aren't a committed result — release the key so
           // a corrected retry can proceed.
-          if (scopedKey) store.delete(scopedKey);
+          if (scopedKey) await store.delete(scopedKey);
           res.status(400).json({ error: parsed.error.format() });
           return;
         }
@@ -116,7 +231,7 @@ router.post(
           mimeType: req.file.mimetype,
         });
 
-        sendResult(201, {
+        await sendResult(201, {
           ...resource,
           accessUrl: `${config.BASE_URL}/resources/${resource.id}`,
         });
@@ -126,8 +241,19 @@ router.post(
       // Link resource
       const parsed = linkPublishSchema.safeParse(req.body);
       if (!parsed.success) {
-        if (scopedKey) store.delete(scopedKey);
+        if (scopedKey) await store.delete(scopedKey);
         res.status(400).json({ error: parsed.error.format() });
+        return;
+      }
+
+      try {
+        await assertSafeWebhookUrl(parsed.data.externalUrl, {
+          allowHttp: config.NODE_ENV !== "production",
+        });
+      } catch (err) {
+        if (!(err instanceof UrlGuardError)) throw err;
+        if (scopedKey) store.delete(scopedKey);
+        res.status(400).json({ error: err.message, code: err.code });
         return;
       }
 
@@ -140,14 +266,14 @@ router.post(
         externalUrl: parsed.data.externalUrl,
       });
 
-      sendResult(201, {
+      await sendResult(201, {
         ...resource,
         accessUrl: `${config.BASE_URL}/resources/${resource.id}`,
       });
     } catch (err) {
       // Publish failed — release the key so the client can retry rather than
       // being stuck behind a stale in-progress marker.
-      if (scopedKey) store.delete(scopedKey);
+      if (scopedKey) await store.delete(scopedKey);
       throw err;
     }
   },
@@ -155,10 +281,11 @@ router.post(
 
 // GET /resources — browse catalog (public)
 //
-// Pagination (#162): `limit` (default 20, max 100) and `offset` control the page.
-// Metadata for fetching the next page is returned via response headers rather
-// than the body, so the response stays a plain array for existing clients:
-//   X-Total-Count, X-Limit, X-Offset, X-Next-Offset (omitted on the last page)
+// Pagination (#162, #349): supports opaque keyset `cursor` pagination alongside
+// backward-compatible `limit` (default 20, max 100) and `offset`.
+// Metadata for fetching the next page is returned via response headers so the
+// body stays a plain array for existing clients:
+//   X-Total-Count, X-Limit, X-Offset, X-Has-More, X-Next-Cursor, X-Next-Offset
 //
 // Sorting (#163): `sort` accepts newest (default), price_asc, price_desc, title.
 router.get("/resources", async (req, res) => {
@@ -168,22 +295,39 @@ router.get("/resources", async (req, res) => {
     return;
   }
 
+  if (parsed.data.cursor !== undefined && !decodeCatalogCursor(parsed.data.cursor)) {
+    res.status(400).json({ error: "Invalid cursor" });
+    return;
+  }
+
   const hasFilters = Object.values(parsed.data).some((v) => v !== undefined);
   const limit = parsed.data.limit ?? CATALOG_DEFAULT_LIMIT;
-  const offset = parsed.data.offset ?? 0;
+  const offset = parsed.data.cursor ? 0 : (parsed.data.offset ?? 0);
 
-  const filters = { ...parsed.data, limit, offset };
+  // Fetch limit + 1 when using cursor pagination to accurately compute hasMore & nextCursor.
+  const filters = parsed.data.cursor
+    ? { ...parsed.data, limit: limit + 1, offset: 0 }
+    : { ...parsed.data, limit, offset };
 
-  const [catalog, total] = await Promise.all([
+  const [rawCatalog, total] = await Promise.all([
     listCatalog(filters),
     countCatalog(hasFilters ? parsed.data : undefined),
   ]);
 
-  const nextOffset = offset + catalog.length < total ? offset + catalog.length : null;
+  const hasMore = parsed.data.cursor
+    ? rawCatalog.length > limit
+    : offset + rawCatalog.length < total;
+  const catalog = parsed.data.cursor && hasMore ? rawCatalog.slice(0, limit) : rawCatalog;
+  const nextOffset = !parsed.data.cursor && hasMore ? offset + catalog.length : null;
+  const lastItem = catalog[catalog.length - 1];
+  const nextCursor =
+    hasMore && lastItem ? encodeCatalogCursor(lastItem.createdAt, lastItem.id) : null;
 
   res.setHeader("X-Total-Count", String(total));
   res.setHeader("X-Limit", String(limit));
   res.setHeader("X-Offset", String(offset));
+  res.setHeader("X-Has-More", String(hasMore));
+  if (nextCursor !== null) res.setHeader("X-Next-Cursor", nextCursor);
   if (nextOffset !== null) res.setHeader("X-Next-Offset", String(nextOffset));
 
   res.json(
@@ -245,285 +389,58 @@ router.get("/resources/:id/thumbnail", async (req, res) => {
 router.get("/resources/:id", downloadTokenAuth, dynamicPaywall, async (req, res) => {
   const resource = (req as any).resource;
 
-  // Record payment — best-effort payer extraction, never blocks delivery
-  let payerAddress = "unknown";
-  const paymentHeader = req.headers["x-payment"] ?? req.headers["payment-signature"];
-  if (paymentHeader && typeof paymentHeader === "string") {
-    const { payer, parseError } = parsePayerFromXPayment(paymentHeader);
-    if (payer) {
-      payerAddress = payer;
-    } else if (parseError) {
-      getLogger().warn(
-        { event: "x_payment_parse_error", resourceId: resource.id, error: parseError },
-        "failed to parse X-Payment header; payer recorded as unknown",
-      );
-  const resumedToken = (req as any).downloadToken as DownloadTokenPayload | undefined;
-
-  let paymentId: string;
-  let paymentAmount = String(resource.price);
-  let paymentRecipient = String(resource.walletAddress);
-  let paymentPaidAt: Date | string = new Date().toISOString();
-  let downloadToken: string;
-  let downloadTokenExpiresAt: number;
-
-  if (resumedToken) {
-    paymentId = resumedToken.paymentId;
-    downloadToken =
-      (req.headers["x-download-token"] as string | undefined) ??
-      (typeof req.query.downloadToken === "string" ? req.query.downloadToken : "");
-    downloadTokenExpiresAt = resumedToken.exp;
-  } else {
-    // Record payment — best-effort payer extraction, never blocks delivery
-    let payerAddress = "unknown";
-    const paymentHeader = req.headers["x-payment"];
-    if (paymentHeader && typeof paymentHeader === "string") {
-      const { payer, parseError } = parsePayerFromXPayment(paymentHeader);
-      if (payer) {
-        payerAddress = payer;
-      } else if (parseError) {
-        getLogger().warn(
-          { event: "x_payment_parse_error", resourceId: resource.id, error: parseError },
-          "failed to parse X-Payment header; payer recorded as unknown",
-        );
-      }
+    const validation = validateUpload({ mimeType: sniffed, byteSize: body.length });
+    if (!validation.ok) {
+      return res.status(validation.status ?? 415).json({ error: validation.error });
     }
 
-  const { amount: normalizedAmount, amountStroops } = normalizeUsdcAmount(resource.price);
+    const contentSha256 = crypto.createHash('sha256').update(body).digest('hex');
 
-  const [payment] = await db
-    .insert(payments)
-    .values({
-      resourceId: resource.id,
-      payerAddress,
-      recipientAddress: resource.walletAddress,
-      amount: normalizedAmount,
-      amountStroops,
-    })
-    .returning();
-    const [payment] = await db
-      .insert(payments)
+    const objectPath = `resources/${contentSha256}`;
+    const { error: storageError } = await supabase.storage
+      .from('resources')
+      .upload(objectPath, body, { contentType: sniffed, upsert: false });
+    if (storageError) {
+      return res.status(500).json({ error: storageError.message });
+    }
+
+    const [created] = await db
+      .insert(resources)
       .values({
-        resourceId: resource.id,
-        payerAddress,
-        recipientAddress: resource.walletAddress,
-        amount: resource.price,
+        mimeType: sniffed,
+        byteSize: body.length,
+        contentSha256,
+        storagePath: objectPath,
       })
       .returning();
 
-    paymentId = payment.id;
-    paymentAmount = String(payment.amount);
-    paymentRecipient = payment.recipientAddress;
-    paymentPaidAt = payment.paidAt;
-
-    const issued = signDownloadToken({
-      paymentId,
-      resourceId: resource.id,
-      payerAddress,
-    });
-    downloadToken = issued.token;
-    downloadTokenExpiresAt = issued.expiresAt;
-  }
-
-  // Notify subscribed publisher webhooks asynchronously — never blocks resource delivery (#360).
-  if (resource.publisherId && payment) {
-    void dispatchResourcePurchasedEvent({
-      publisherId: resource.publisherId,
-      resourceId: resource.id,
-      resourceTitle: resource.title,
-      paymentId: payment.id,
-      payerAddress,
-      recipientAddress: payment.recipientAddress,
-      amount: payment.amount,
-      paidAt: payment.paidAt,
-    }).catch((err) => {
-      getLogger().warn(
-        { event: "webhook_purchase_dispatch_error", resourceId: resource.id, err },
-        "failed to dispatch purchase webhook",
-      );
-    });
-  }
-
-  if (resource.resourceType === "link") {
-    res.json({
-      url: resource.externalUrl,
-      receipt: {
-        paymentId: payment.id,
-        amount: payment.amount,
-        amountStroops: payment.amountStroops.toString(),
-        paymentId,
-        amount: paymentAmount,
-        currency: "USDC",
-        paidTo: paymentRecipient,
-        paidAt: paymentPaidAt,
-      },
-      downloadToken,
-      downloadTokenExpiresAt,
-    });
-    return;
-  }
-
-  // Stream file from Supabase Storage without buffering into Node heap (#356)
-  if (!resource.storagePath) {
-    res.status(500).json({ error: "Resource file not found" });
-    return;
-  }
-
-  // Add receipt & resumable download token headers for file downloads
-  res.setHeader("X-Payment-Id", paymentId);
-  res.setHeader("X-Payment-Amount", `${paymentAmount} USDC`);
-  res.setHeader("X-Payment-Recipient", paymentRecipient);
-  if (downloadToken) {
-    res.setHeader("X-Download-Token", downloadToken);
-    res.setHeader("X-Download-Token-Expires-At", String(downloadTokenExpiresAt));
-  }
-  if (resumedToken) {
-    res.setHeader("X-Download-Token-Resumed", "true");
-  }
-
-  const abortController = new AbortController();
-  const abortStream = () => {
-    if (!abortController.signal.aborted) {
-      abortController.abort(new Error("Client disconnected"));
-    }
-  };
-  req.once("aborted", abortStream);
-  res.once("close", () => {
-    if (!res.writableEnded) {
-      abortStream();
-    }
-  });
-
-  const rangeHeader = typeof req.headers.range === "string" ? req.headers.range : undefined;
-  const ifNoneMatch =
-    typeof req.headers["if-none-match"] === "string" ? req.headers["if-none-match"] : undefined;
-
-  let fileStreamResult;
-  try {
-    fileStreamResult = await streamFile(resource.storagePath, {
-      rangeHeader,
-      ifNoneMatch,
-      signal: abortController.signal,
-    });
-  } catch (err) {
-    if (abortController.signal.aborted) {
-      return;
-    }
-    if (err instanceof StorageDownloadError) {
-      res.status(err.status === 404 ? 404 : 502).json({
-        error: err.status === 404 ? "Resource file not found" : "Failed to stream resource file",
-      });
-      return;
-    }
-    throw err;
-  }
-
-  res.setHeader("Accept-Ranges", fileStreamResult.acceptRanges);
-  if (fileStreamResult.etag) {
-    res.setHeader("ETag", fileStreamResult.etag);
-  }
-  if (fileStreamResult.contentRange) {
-    res.setHeader("Content-Range", fileStreamResult.contentRange);
-  }
-  if (fileStreamResult.contentLength !== undefined) {
-    res.setHeader("Content-Length", String(fileStreamResult.contentLength));
-  }
-
-  if (fileStreamResult.status === 304) {
-    res.status(304).end();
-    return;
-  }
-
-  if (fileStreamResult.status === 416) {
-    res.status(416).end();
-    return;
-  }
-
-  const filename = resource.storagePath.split("/").pop() || "download";
-  res.setHeader("Content-Type", fileStreamResult.mimeType);
-  res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
-  res.status(fileStreamResult.status);
-
-  if (!fileStreamResult.stream) {
-    res.end();
-    return;
-  }
-
-  try {
-    await pipeline(fileStreamResult.stream, res);
-  } catch (err) {
-    if (abortController.signal.aborted || res.destroyed) {
-      return;
-    }
-    if (!res.headersSent) {
-      res.status(502).json({ error: "Failed to stream resource file" });
-      return;
-    }
-    res.destroy(err instanceof Error ? err : undefined);
-  }
-});
-
-// DELETE /resources/:id — delist a resource (authenticated, owner only)
-router.delete("/resources/:id", apiKeyAuth, requestSignatureAuth, async (req, res) => {
-  const resource = await delistResource(req.params.id as string, req.publisher!.id);
-  if (!resource) {
-    res.status(404).json({ error: "Resource not found or not owned by you" });
-    return;
-  }
-  res.json({ message: "Resource delisted", id: resource.id });
-});
-
-// GET /resources/:id/register/prepare — get unsigned register tx (owner only)
-router.get("/resources/:id/register/prepare", apiKeyAuth, async (req, res) => {
-  const publisher = req.publisher!;
-  const resourceId = req.params.id as string;
-
-  const resource = await getResourceById(resourceId);
-  if (!resource) {
-    res.status(404).json({ error: "Resource not found" });
-    return;
-  }
-  if (resource.publisherId !== publisher.id) {
-    res.status(403).json({ error: "Forbidden: you do not own this resource" });
-    return;
-  }
-  if (resource.verificationStatus !== "verified") {
-    res.status(400).json({ error: "Resource must be verified before registering on-chain" });
-    return;
-  }
-  if (resource.onchainStatus === "registered") {
-    res.status(409).json({ error: "Resource is already registered on-chain" });
-    return;
-  }
-
-  try {
-    // Build metadata from resource
-    const metadata = JSON.stringify({
-      title: resource.title,
-      description: resource.description ?? "",
-      contentHash: resource.contentHash,
-    });
-
-    const unsignedXdr = await buildRegisterTx(
-      resource.walletAddress,
-      resourceId,
-      resource.price,
-      metadata,
-    );
-
-    res.json({
-      unsignedXdr,
-      networkPassphrase: NETWORK_PASSPHRASE,
-      metadata: {
-        resourceId,
-        creator: resource.walletAddress,
-        price: resource.price,
-        title: resource.title,
-        description: resource.description,
-      },
+    return res.status(201).json({
+      id: created.id,
+      mimeType: created.mimeType,
+      byteSize: created.byteSize,
+      contentSha256: created.contentSha256,
     });
   } catch (err: any) {
-    res.status(500).json({ error: "Failed to build register transaction", detail: err?.message });
+    if (err?.status === 413) {
+      return res.status(413).json({ error: 'Payload too large' });
+    }
+    return res.status(500).json({ error: 'Upload failed' });
   }
+});
+
+router.get('/resources/:id/meta', async (req: Request, res: Response) => {
+  const { id } = req.params;
+  const [row] = await db.select().from(resources).where(eq(resources.id, id)).limit(1);
+  if (!row) {
+    return res.status(404).json({ error: 'Not found' });
+  }
+  return res.json({
+    id: row.id,
+    mimeType: row.mimeType,
+    byteSize: row.byteSize,
+    contentSha256: row.contentSha256,
+    storagePath: row.storagePath,
+  });
 });
 
 // POST /resources/:id/register — register a verified resource on-chain (owner only)
@@ -801,7 +718,7 @@ router.post(
       .where(eq(resources.id, resourceId))
       .returning();
 
-    res.json({ id: updated.id, price: updated.price, status: "confirmed" });
+    res.json({ id: updated.id, price: updated.price, status: "confirmed", txHash });
   },
 );
 
@@ -890,7 +807,7 @@ router.post(
       .where(eq(resources.id, resourceId))
       .returning();
 
-    res.json({ id: updated.id, newCreator: updated.walletAddress, status: "confirmed" });
+    res.json({ id: updated.id, newCreator: updated.walletAddress, status: "confirmed", txHash });
   },
 );
 

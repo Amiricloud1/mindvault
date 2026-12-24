@@ -46,7 +46,7 @@ export async function fetchResourceMeta(id: string, signal?: AbortSignal): Promi
   return res.json();
 }
 
-export async function fetchCatalog(filters?: CatalogFilters): Promise<any[]> {
+export async function fetchCatalog(filters?: CatalogFilters, signal?: AbortSignal): Promise<any[]> {
   const params = new URLSearchParams();
   if (filters?.search) params.set("search", filters.search);
   if (filters?.minPrice) params.set("minPrice", filters.minPrice);
@@ -58,14 +58,15 @@ export async function fetchCatalog(filters?: CatalogFilters): Promise<any[]> {
   if (filters?.sort && filters.sort !== "newest") params.set("sort", filters.sort);
 
   const qs = params.toString();
-  const res = await fetch(`${API_BASE}/resources${qs ? `?${qs}` : ""}`);
+  const res = await fetch(`${API_BASE}/resources${qs ? `?${qs}` : ""}`, { signal });
   if (!res.ok) throw new Error("Failed to fetch catalog");
   return res.json();
 }
 
-export async function fetchMyResources(apiKey: string): Promise<any[]> {
+export async function fetchMyResources(apiKey: string, signal?: AbortSignal): Promise<any[]> {
   const res = await fetch(`${API_BASE}/publishers/me/resources`, {
     headers: { "x-api-key": apiKey },
+    signal,
   });
   if (!res.ok) throw new Error("Failed to fetch your resources");
   return res.json();
@@ -203,8 +204,8 @@ export async function prepareSetPrice(
   return res.json();
 }
 
-export async function fetchRegistryStatus(): Promise<{ resourceCount: number }> {
-  const res = await fetch(`${API_BASE}/registry/status`);
+export async function fetchRegistryStatus(signal?: AbortSignal): Promise<{ resourceCount: number }> {
+  const res = await fetch(`${API_BASE}/registry/status`, { signal });
   if (!res.ok) throw new Error("Failed to fetch registry status");
   return res.json();
 }
@@ -232,7 +233,7 @@ export async function submitTransferOwnership(
   signedXdr: string,
   newCreator: string,
   apiKey: string,
-): Promise<{ id: string; newCreator: string; status: string }> {
+): Promise<{ id: string; newCreator: string; status: string; txHash?: string }> {
   const body = JSON.stringify({ signedXdr, newCreator });
   const res = await signedPublisherFetch(`${API_BASE}/resources/${resourceId}/ownership`, apiKey, {
     method: "POST",
@@ -322,7 +323,7 @@ export async function submitSetPrice(
   signedXdr: string,
   price: string,
   apiKey: string,
-): Promise<{ id: string; price: string; status: string }> {
+): Promise<{ id: string; price: string; status: string; txHash?: string }> {
   const body = JSON.stringify({ signedXdr, price });
   const res = await signedPublisherFetch(`${API_BASE}/resources/${resourceId}/price`, apiKey, {
     method: "POST",

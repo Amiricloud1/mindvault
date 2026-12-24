@@ -36,9 +36,9 @@ const verifyPaywall = paymentMiddleware(verifyRoutes, sharedX402ResourceServer);
 router.post(
   "/verify-content",
   verifyIpRateLimit,
+  validate(verifyContentSchema),
   verifyPaywall,
   verifyWalletRateLimit,
-  validate(verifyContentSchema),
   async (req, res) => {
     const { content, resourceId } = req.body;
 

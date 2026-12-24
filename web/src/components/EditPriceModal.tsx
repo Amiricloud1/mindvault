@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useEditPrice } from "../hooks/useEditPrice.js";
 import { ModalDialog } from "./ModalDialog.js";
+import { ExplorerLink } from "./ExplorerLink.js";
 
 interface Props {
   resourceId: string;
@@ -21,7 +22,10 @@ const STATUS_LABELS: Record<string, string> = {
 
 export function EditPriceModal({ resourceId, currentPrice, apiKey, onClose, onConfirmed }: Props) {
   const [price, setPrice] = useState(currentPrice);
-  const { status, newPrice, error, networkWarning, editPrice } = useEditPrice(resourceId, apiKey);
+  const { status, newPrice, error, networkWarning, txHash, editPrice } = useEditPrice(
+    resourceId,
+    apiKey,
+  );
   const confirmedRef = useRef(false);
 
   const busy = ["preparing", "signing", "submitting"].includes(status);
@@ -88,6 +92,14 @@ export function EditPriceModal({ resourceId, currentPrice, apiKey, onClose, onCo
         {status === "confirmed" && (
           <p className="text-sm font-medium text-green-600 dark:text-green-400">
             Price updated to {newPrice} USDC on-chain and in the database.
+            {txHash && (
+              <>
+                {" "}
+                <ExplorerLink type="tx" value={txHash}>
+                  View transaction
+                </ExplorerLink>
+              </>
+            )}
           </p>
         )}
 

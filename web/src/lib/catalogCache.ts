@@ -24,6 +24,7 @@ export interface CatalogCacheOptions {
   maxAgeMs?: number;
   /** Clock provider for deterministic testing (defaults to Date.now). */
   now?: () => number;
+  signal?: AbortSignal;
 }
 
 /**
@@ -219,7 +220,7 @@ export async function fetchCatalogWithCache(
   const key = canonicalizeCacheKey(filters);
 
   try {
-    const data = await fetchCatalog(filters);
+    const data = await fetchCatalog(filters, options.signal);
     const nowMs = nowFn();
     writeCacheEntry(key, {
       version: SCHEMA_VERSION,
@@ -229,6 +230,7 @@ export async function fetchCatalogWithCache(
     });
     return { data, stale: false, syncedAt: new Date(nowMs) };
   } catch (err) {
+    if (options.signal?.aborted || (err instanceof Error && err.name === "AbortError")) throw err;
     const cached = readCacheEntry(key, nowFn(), maxAgeMs);
     if (cached) {
       return { data: cached.data, stale: true, syncedAt: new Date(cached.at) };

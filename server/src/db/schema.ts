@@ -9,8 +9,16 @@ import {
   pgEnum,
   jsonb,
   index,
+  customType,
 } from "drizzle-orm/pg-core";
+import { sql, type SQL } from "drizzle-orm";
 import { createId } from "@paralleldrive/cuid2";
+
+const tsvector = customType<{ data: string }>({
+  dataType() {
+    return "tsvector";
+  },
+});
 
 export const resourceTypeEnum = pgEnum("resource_type", ["file", "link"]);
 
@@ -37,6 +45,7 @@ export const publishers = pgTable("publishers", {
   email: text("email").notNull().unique(),
   walletAddress: text("wallet_address").notNull(),
   apiKeyHash: text("api_key_hash").notNull(),
+  apiKeyRevokedAt: timestamp("api_key_revoked_at"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
 });
 
@@ -58,6 +67,10 @@ export const resources = pgTable(
     storagePath: text("storage_path"),
     thumbnailPath: text("thumbnail_path"),
     contentHash: text("content_hash"),
+    // Streaming SHA-256 digest of the uploaded file bytes (#351).
+    contentSha256: text("content_sha256"),
+    // Exact byte length of the uploaded file (#351).
+    byteSize: bigint("byte_size", { mode: "number" }),
     externalUrl: text("external_url"),
     mimeType: text("mime_type"),
     verificationStatus: verificationStatusEnum("verification_status").notNull().default("pending"),
@@ -65,7 +78,16 @@ export const resources = pgTable(
     listed: boolean("listed").notNull().default(false),
     onchainStatus: onchainStatusEnum("onchain_status").notNull().default("none"),
     onchainTxHash: text("onchain_tx_hash"),
+    // Retry state for the pending on-chain registration worker (#353).
+    retryCount: integer("retry_count").notNull().default(0),
+    nextRetryAt: timestamp("next_retry_at"),
+    lastErrorCode: text("last_error_code"),
     tags: jsonb("tags").$type<string[]>().notNull().default([]),
+    // Weighted full-text search vector: title (A) ranked above description (B) (#349).
+    searchVector: tsvector("search_vector").generatedAlwaysAs(
+      (): SQL =>
+        sql`setweight(to_tsvector('english', coalesce(title, '')), 'A') || setweight(to_tsvector('english', coalesce(description, '')), 'B')`,
+    ),
     createdAt: timestamp("created_at").defaultNow().notNull(),
   },
   (table) => ({
@@ -74,11 +96,24 @@ export const resources = pgTable(
       table.verificationStatus,
       table.createdAt,
     ),
+    // Keyset cursor pagination index on (listed, created_at, id) (#349).
+    catalogKeysetIdx: index("idx_resources_catalog_keyset").on(
+      table.listed,
+      table.createdAt,
+      table.id,
+    ),
+    // GIN index on generated tsvector column for full-text search (#349).
+    searchVectorIdx: index("idx_resources_search_vector").using("gin", table.searchVector),
     // Publisher dashboards list a single publisher's resources (#285).
     publisherIdx: index("idx_resources_publisher_id").on(table.publisherId),
     // Verification-status filters that aren't anchored to `listed` can't use the
     // composite catalog index, so they get their own (#285).
     verificationStatusIdx: index("idx_resources_verification_status").on(table.verificationStatus),
+    // Pending on-chain registrations are claimed by status + next_retry_at (#353).
+    onchainRetryIdx: index("idx_resources_onchain_retry").on(
+      table.onchainStatus,
+      table.nextRetryAt,
+    ),
   }),
 );
 
@@ -204,3 +239,28 @@ export const webhookDeliveries = pgTable(
     ),
   }),
 );
+
+// Idempotency records — persisted in Postgres for multi-instance / restart safety (#344)
+export const idempotencyKeys = pgTable(
+  "idempotency_keys",
+  {
+    key: text("key").primaryKey(),
+    publisherId: text("publisher_id").notNull(),
+    inProgress: boolean("in_progress").notNull().default(true),
+    status: integer("status"),
+    body: jsonb("body"),
+    expiresAt: timestamp("expires_at").notNull(),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    updatedAt: timestamp("updated_at").defaultNow().notNull(),
+  },
+  (table) => ({
+    expiresAtIdx: index("idx_idempotency_keys_expires_at").on(table.expiresAt),
+  }),
+);
+
+// Soroban event listener checkpoints — persisted in Postgres (#345)
+export const eventCheckpoints = pgTable("event_checkpoints", {
+  contractId: text("contract_id").primaryKey(),
+  lastLedger: integer("last_ledger").notNull(),
+  updatedAt: timestamp("updated_at").defaultNow().notNull(),
+});

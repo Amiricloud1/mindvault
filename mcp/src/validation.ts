@@ -352,6 +352,9 @@ export const TOOL_ARGUMENT_SPECS: Record<string, ToolArgumentSpec> = {
   mindvault_purchase_status: {
     idempotencyKey: { ...IDEMPOTENCY_KEY, required: true },
   },
+  mindvault_reconcile_purchases: {
+    repairLocal: { kind: "flag" },
+  },
   mindvault_export_receipts: {
     format: { kind: "enum", values: ["json", "csv", "ndjson"] },
     resourceId: { ...RESOURCE_ID, required: false },
@@ -1084,6 +1087,65 @@ function validateHash(
 export type ValidatedArgs = Record<string, string | boolean | string[] | number>;
 
 /**
+ * Unknown-argument issues for a call: every key the spec does not recognise.
+ * Shared by full validation and the dry-run path (#432), so a misspelled key
+ * is rejected the same way whichever path the call takes.
+ */
+function unknownArgumentIssues(
+  tool: string,
+  spec: ToolArgumentSpec,
+  provided: Record<string, unknown>,
+): ValidationIssue[] {
+  const known = new Set(Object.keys(spec));
+  const accepted = Object.keys(spec);
+  const issues: ValidationIssue[] = [];
+  for (const field of Object.keys(provided)) {
+    if (known.has(field)) continue;
+    issues.push({
+      field,
+      code: "unknown_argument",
+      message:
+        `${field} is not a recognized argument for ${tool}. ` +
+        (accepted.length > 0
+          ? `Accepted arguments: ${accepted.join(", ")}.`
+          : "This tool takes no arguments."),
+    });
+  }
+  return issues;
+}
+
+/**
+ * Reject unknown argument names without validating the rest of the call (#432).
+ *
+ * Used for dry-run calls, which skip full validation so that an incomplete
+ * preview can still run. A misspelled key on a dry run would otherwise be
+ * ignored and the preview would not match the real call it is meant to check.
+ *
+ * @throws {ToolValidationError} when any argument name is not in the spec
+ */
+export function assertNoUnknownArguments(tool: string, rawArgs: unknown): void {
+  if (typeof rawArgs !== "object" || rawArgs === null || Array.isArray(rawArgs)) return;
+  const spec = TOOL_ARGUMENT_SPECS[tool] ?? schemaArgumentSpec(tool);
+  if (!spec) return;
+  const issues = unknownArgumentIssues(tool, spec, rawArgs as Record<string, unknown>);
+  if (issues.length > 0) throw new ToolValidationError(tool, issues);
+}
+
+/**
+ * Key-only spec built from a tool's advertised input schema (#432). Covers
+ * tools that validate their own arguments (e.g. `mindvault_publish_batch`) and
+ * have no ArgumentSpec, so their unknown keys can still be rejected.
+ */
+function schemaArgumentSpec(tool: string): ToolArgumentSpec | undefined {
+  const definition = TOOL_DEFINITIONS.find((t) => t.name === tool);
+  const properties = definition?.inputSchema?.properties;
+  if (!properties) return undefined;
+  return Object.fromEntries(
+    Object.keys(properties).map((key) => [key, { kind: "string" } as ArgumentSpec]),
+  );
+}
+
+/**
  * Validate and normalize a tool call's arguments.
  *
  * @throws {UnknownToolError}    when the tool is not part of the surface
@@ -1107,24 +1169,10 @@ export function validateToolArgs(tool: string, rawArgs: unknown): ValidatedArgs 
   }
 
   const provided = args as Record<string, unknown>;
-  const known = new Set(Object.keys(spec));
   const out: ValidatedArgs = {};
 
   // Unknown arguments first: a typo is more useful reported than ignored.
-  for (const field of Object.keys(provided)) {
-    if (!known.has(field)) {
-      const accepted = Object.keys(spec);
-      issues.push({
-        field,
-        code: "unknown_argument",
-        message:
-          `${field} is not a recognized argument for ${tool}. ` +
-          (accepted.length > 0
-            ? `Accepted arguments: ${accepted.join(", ")}.`
-            : "This tool takes no arguments."),
-      });
-    }
-  }
+  issues.push(...unknownArgumentIssues(tool, spec, provided));
 
   for (const [field, fieldSpec] of Object.entries(spec)) {
     const value = provided[field];

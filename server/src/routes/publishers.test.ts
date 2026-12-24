@@ -2,7 +2,9 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 import express from "express";
 import request from "supertest";
 import { createHash } from "node:crypto";
+import { Keypair } from "@stellar/stellar-sdk";
 import { averageStroops, resolvePaymentStroops } from "../utils/usdc.js";
+import { clearWalletChallenges } from "../lib/walletChallenge.js";
 
 const { PUBLISHERS_MARKER, RESOURCES_MARKER, PAYMENTS_MARKER } = vi.hoisted(() => ({
   PUBLISHERS_MARKER: {
@@ -153,27 +155,44 @@ function createTestApp() {
   return app;
 }
 
-describe("POST /publishers — registration (#294)", () => {
+describe("POST /publishers — registration (#294, #342)", () => {
+  let walletKeypair: Keypair;
+
   beforeEach(() => {
     mockRegisterPublisher.mockReset();
+    clearWalletChallenges();
+    walletKeypair = Keypair.random();
   });
 
-  it("registers a publisher and returns the one-time API key", async () => {
+  async function issueSignedRegistration(kp: Keypair) {
+    const app = createTestApp();
+    const challengeRes = await request(app)
+      .get("/publishers/challenge")
+      .query({ walletAddress: kp.publicKey() });
+    const challenge = challengeRes.body.challenge as string;
+    const signature = kp.sign(Buffer.from(challenge, "utf8")).toString("base64");
+    return { app, challenge, signature };
+  }
+
+  it("registers a publisher with a valid wallet challenge signature and returns the one-time API key", async () => {
     mockRegisterPublisher.mockResolvedValue({
       publisher: {
         id: "pub-1",
         name: "Alice",
         email: "alice@example.com",
-        walletAddress: "GALICE",
+        walletAddress: walletKeypair.publicKey(),
         createdAt: new Date("2026-01-01"),
       },
       apiKey: "mv_freshkey",
     });
 
-    const res = await request(createTestApp()).post("/publishers").send({
+    const { app, challenge, signature } = await issueSignedRegistration(walletKeypair);
+    const res = await request(app).post("/publishers").send({
       name: "Alice",
       email: "alice@example.com",
-      walletAddress: "GALICE",
+      walletAddress: walletKeypair.publicKey(),
+      challenge,
+      signature,
     });
 
     expect(res.status).toBe(201);
@@ -181,21 +200,41 @@ describe("POST /publishers — registration (#294)", () => {
       id: "pub-1",
       name: "Alice",
       email: "alice@example.com",
-      walletAddress: "GALICE",
+      walletAddress: walletKeypair.publicKey(),
       apiKey: "mv_freshkey",
     });
     expect(mockRegisterPublisher).toHaveBeenCalledWith({
       name: "Alice",
       email: "alice@example.com",
-      walletAddress: "GALICE",
+      walletAddress: walletKeypair.publicKey(),
     });
   });
 
+  it("returns 401 when wallet ownership signature is invalid", async () => {
+    const { app, challenge } = await issueSignedRegistration(walletKeypair);
+    const otherKeypair = Keypair.random();
+    const badSignature = otherKeypair.sign(Buffer.from(challenge, "utf8")).toString("base64");
+
+    const res = await request(app).post("/publishers").send({
+      name: "Alice",
+      email: "alice@example.com",
+      walletAddress: walletKeypair.publicKey(),
+      challenge,
+      signature: badSignature,
+    });
+
+    expect(res.status).toBe(401);
+    expect(mockRegisterPublisher).not.toHaveBeenCalled();
+  });
+
   it("returns 400 for an invalid email", async () => {
-    const res = await request(createTestApp()).post("/publishers").send({
+    const { app, challenge, signature } = await issueSignedRegistration(walletKeypair);
+    const res = await request(app).post("/publishers").send({
       name: "Alice",
       email: "not-an-email",
-      walletAddress: "GALICE",
+      walletAddress: walletKeypair.publicKey(),
+      challenge,
+      signature,
     });
 
     expect(res.status).toBe(400);
@@ -205,7 +244,7 @@ describe("POST /publishers — registration (#294)", () => {
   it("returns 400 when a required field is missing", async () => {
     const res = await request(createTestApp()).post("/publishers").send({
       email: "alice@example.com",
-      walletAddress: "GALICE",
+      walletAddress: walletKeypair.publicKey(),
     });
 
     expect(res.status).toBe(400);
@@ -213,10 +252,13 @@ describe("POST /publishers — registration (#294)", () => {
   });
 
   it("returns 400 for unexpected extra fields (strict schema)", async () => {
-    const res = await request(createTestApp()).post("/publishers").send({
+    const { app, challenge, signature } = await issueSignedRegistration(walletKeypair);
+    const res = await request(app).post("/publishers").send({
       name: "Alice",
       email: "alice@example.com",
-      walletAddress: "GALICE",
+      walletAddress: walletKeypair.publicKey(),
+      challenge,
+      signature,
       isAdmin: true,
     });
 
@@ -229,10 +271,13 @@ describe("POST /publishers — registration (#294)", () => {
       new Error("duplicate key value violates unique constraint"),
     );
 
-    const res = await request(createTestApp()).post("/publishers").send({
+    const { app, challenge, signature } = await issueSignedRegistration(walletKeypair);
+    const res = await request(app).post("/publishers").send({
       name: "Alice",
       email: "alice@example.com",
-      walletAddress: "GALICE",
+      walletAddress: walletKeypair.publicKey(),
+      challenge,
+      signature,
     });
 
     expect(res.status).toBe(409);
@@ -242,10 +287,13 @@ describe("POST /publishers — registration (#294)", () => {
   it("rethrows unexpected errors from the service", async () => {
     mockRegisterPublisher.mockRejectedValue(new Error("database is down"));
 
-    const res = await request(createTestApp()).post("/publishers").send({
+    const { app, challenge, signature } = await issueSignedRegistration(walletKeypair);
+    const res = await request(app).post("/publishers").send({
       name: "Alice",
       email: "alice@example.com",
-      walletAddress: "GALICE",
+      walletAddress: walletKeypair.publicKey(),
+      challenge,
+      signature,
     });
 
     expect(res.status).toBe(500);

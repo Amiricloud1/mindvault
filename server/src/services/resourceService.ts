@@ -1,4 +1,4 @@
-import { eq, and, desc } from "drizzle-orm";
+import { eq, and, desc, sql } from "drizzle-orm";
 import { db } from "../db/client.js";
 import { resources, publishers, verifications } from "../db/schema.js";
 import { uploadFile, deleteFile } from "../storage/supabaseStorage.js";
@@ -151,12 +151,26 @@ export type CatalogListFilters = {
   minPrice?: string;
   maxPrice?: string;
   search?: string;
+  tag?: string;
   resourceType?: "file" | "link";
   owner?: string;
   sort?: CatalogSort;
   limit?: number;
   offset?: number;
+  cursor?: string;
 };
+
+export type CatalogCursorPayload = {
+  createdAt: Date;
+  id: string;
+};
+
+export class InvalidCursorError extends Error {
+  constructor(message = "Invalid pagination cursor") {
+    super(message);
+    this.name = "InvalidCursorError";
+  }
+}
 
 export type CatalogPage<T> = {
   items: T[];
@@ -164,7 +178,78 @@ export type CatalogPage<T> = {
   limit: number;
   offset: number;
   nextOffset: number | null;
+  nextCursor: string | null;
+  hasMore: boolean;
 };
+
+/** Encodes a deterministic keyset cursor `(createdAt, id)` as opaque base64url. */
+export function encodeCatalogCursor(createdAt: Date | string, id: string): string {
+  const iso = createdAt instanceof Date ? createdAt.toISOString() : new Date(createdAt).toISOString();
+  return Buffer.from(JSON.stringify({ c: iso, i: id }), "utf8").toString("base64url");
+}
+
+/** Decodes and validates an opaque keyset cursor. Returns `null` if malformed. */
+export function decodeCatalogCursor(cursor: string): CatalogCursorPayload | null {
+  if (!cursor || typeof cursor !== "string") return null;
+  try {
+    const raw = Buffer.from(cursor, "base64url").toString("utf8");
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object") return null;
+    const { c, i } = parsed as { c?: unknown; i?: unknown };
+    if (typeof c !== "string" || typeof i !== "string" || i.trim().length === 0) {
+      return null;
+    }
+    const ts = Date.parse(c);
+    if (Number.isNaN(ts)) return null;
+    return { createdAt: new Date(ts), id: i };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Builds Postgres `ts_rank` SQL expression using weighted `setweight` on
+ * `search_vector` (title weight A > description weight B) (#349).
+ */
+export function buildFtsRankSql(searchQuery: string) {
+  return sql<number>`ts_rank(${resources.searchVector}, plainto_tsquery('english', ${searchQuery}))`;
+}
+
+/**
+ * Deterministic search relevance score mirroring Postgres weighted `ts_rank`
+ * (weight A = 1.0 for title, weight B = 0.4 for description), with an exact
+ * title match bonus so exact title hits always outrank description-only hits.
+ */
+export function computeSearchRank(
+  title: string,
+  description: string | null | undefined,
+  search: string,
+): number {
+  const query = normalizeSearchTerm(search);
+  if (!query) return 0;
+
+  const normTitle = normalizeSearchTerm(title ?? "");
+  const normDesc = normalizeSearchTerm(description ?? "");
+  const terms = query.split(" ").filter(Boolean);
+
+  let score = 0;
+  if (normTitle === query) {
+    score += 10.0;
+  } else if (normTitle.includes(query)) {
+    score += 3.0;
+  }
+
+  if (normDesc.includes(query)) {
+    score += 0.8;
+  }
+
+  for (const term of terms) {
+    if (normTitle.includes(term)) score += 1.0;
+    if (normDesc.includes(term)) score += 0.4;
+  }
+
+  return score;
+}
 
 const CATALOG_DEFAULT_LIMIT = 20;
 const PRICE_DECIMAL_RE = /^\d+(\.\d+)?$/;
@@ -217,23 +302,36 @@ function comparePriceSort(a: string, b: string, direction: "asc" | "desc"): numb
   return direction === "asc" ? cmp : -cmp;
 }
 
-export function sortCatalogRows<T extends { price: string; title: string; createdAt?: Date | string }>(
-  rows: T[],
-  sort: CatalogSort,
-): T[] {
-  // "newest" is the default — handled by ORDER BY created_at DESC in queryCatalog (#287).
-  if (sort === "newest" || !sort) return rows;
+function compareCreatedAtIdDesc(
+  a: { createdAt?: Date | string; id?: string },
+  b: { createdAt?: Date | string; id?: string },
+): number {
+  const timeA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+  const timeB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+  if (timeA !== timeB) return timeB - timeA;
+  const idA = a.id ?? "";
+  const idB = b.id ?? "";
+  if (idA === idB) return 0;
+  return idA > idB ? -1 : 1;
+}
 
+export function sortCatalogRows<
+  T extends { price: string; title: string; createdAt?: Date | string; id?: string },
+>(rows: T[], sort: CatalogSort): T[] {
   const sorted = [...rows];
   switch (sort) {
     case "price_asc":
-      sorted.sort((a, b) => comparePriceSort(a.price, b.price, "asc"));
+      sorted.sort((a, b) => comparePriceSort(a.price, b.price, "asc") || compareCreatedAtIdDesc(a, b));
       break;
     case "price_desc":
-      sorted.sort((a, b) => comparePriceSort(a.price, b.price, "desc"));
+      sorted.sort((a, b) => comparePriceSort(a.price, b.price, "desc") || compareCreatedAtIdDesc(a, b));
       break;
     case "title":
-      sorted.sort((a, b) => a.title.localeCompare(b.title));
+      sorted.sort((a, b) => a.title.localeCompare(b.title) || compareCreatedAtIdDesc(a, b));
+      break;
+    case "newest":
+    default:
+      sorted.sort(compareCreatedAtIdDesc);
       break;
   }
   return sorted;
@@ -265,7 +363,7 @@ async function queryCatalog() {
     .from(resources)
     .innerJoin(publishers, eq(resources.publisherId, publishers.id))
     .where(eq(resources.listed, true))
-    .orderBy(desc(resources.createdAt));
+    .orderBy(desc(resources.createdAt), desc(resources.id));
 }
 
 async function getCachedCatalogRows(): Promise<Awaited<ReturnType<typeof queryCatalog>>> {
@@ -288,11 +386,13 @@ export function applyCatalogFilters<
     resourceType: string;
     publisherName: string;
     walletAddress: string;
+    tags?: string[];
   },
 >(rows: T[], filters?: CatalogListFilters): T[] {
   if (!filters) return rows;
 
   const search = filters.search ? normalizeSearchTerm(filters.search) : undefined;
+  const tag = filters.tag?.trim().toLowerCase() || undefined;
   const owner = filters.owner?.trim().toLowerCase() || undefined;
   // Prices are stored as decimal strings (e.g. "0.50"); compare with exact
   // decimal precision and inclusively so "0.5", "0.50", and "0.5000000" match
@@ -305,6 +405,12 @@ export function applyCatalogFilters<
       const title = normalizeSearchTerm(r.title ?? "");
       const description = normalizeSearchTerm(r.description ?? "");
       if (!title.includes(search) && !description.includes(search)) {
+        return false;
+      }
+    }
+    if (tag) {
+      const rowTags = Array.isArray(r.tags) ? r.tags : [];
+      if (!rowTags.some((t) => t.trim().toLowerCase() === tag)) {
         return false;
       }
     }
@@ -350,34 +456,66 @@ function catalogCacheKey(kind: "list" | "count", filters?: CatalogListFilters): 
     const q = filters.search.trim().toLowerCase();
     if (q) norm.q = q;
   }
+  if (filters.tag) {
+    const t = filters.tag.trim().toLowerCase();
+    if (t) norm.tag = t;
+  }
   if (filters.resourceType) norm.rt = filters.resourceType;
   if (filters.owner) {
     const o = filters.owner.trim().toLowerCase();
     if (o) norm.owner = o;
   }
   if (filters.sort) norm.sort = filters.sort;
-  // Count ignores pagination (#162), so omit limit/offset from the count key so
+  // Count ignores pagination (#162), so omit limit/offset/cursor from the count key so
   // all pages of the same filter share one cached total.
   if (kind === "list") {
     if (filters.limit !== undefined) norm.limit = filters.limit;
     if (filters.offset !== undefined) norm.offset = filters.offset;
+    if (filters.cursor !== undefined) norm.cursor = filters.cursor;
   }
   return `${kind}:` + JSON.stringify(norm, Object.keys(norm).sort());
 }
 
-// The full listed set is cached once under CATALOG_KEY; on top of that, each
-// distinct filter/sort/pagination combination caches its computed response under
-// a normalized key (#316) so popular identical queries skip the in-memory
-// filter/sort/paginate work entirely. The per-filter cache is bounded (FIFO via
-// CATALOG_CACHE_MAX_KEYS) so high-cardinality inputs (price, search) can't grow
-// keys without limit, and it is cleared on any resource mutation.
-//
-// `sort` (#163) and `limit`/`offset` (#162) are applied after filtering, in that
-// order, so pagination always walks a stable, sorted sequence. Omitting limit/offset
-// preserves the historical "return everything" behavior for existing callers.
+function applyCursorFilter<T extends { createdAt: Date | string; id: string }>(
+  rows: T[],
+  cursor: CatalogCursorPayload,
+): T[] {
+  const cursorTime = cursor.createdAt.getTime();
+  return rows.filter((r) => {
+    const rowTime = new Date(r.createdAt).getTime();
+    if (rowTime < cursorTime) return true;
+    if (rowTime === cursorTime && r.id < cursor.id) return true;
+    return false;
+  });
+}
+
+function orderCatalogResults<
+  T extends { id: string; title: string; description: string | null; price: string; createdAt: Date | string },
+>(rows: T[], filters?: CatalogListFilters): T[] {
+  const search = filters?.search?.trim();
+  // When searching without an explicit non-default sort, rank by FTS relevance
+  // (title matches above description matches) with (createdAt DESC, id DESC) tie-breaker (#349).
+  if (search && (!filters?.sort || filters.sort === "newest")) {
+    return [...rows].sort((a, b) => {
+      const rankDiff =
+        computeSearchRank(b.title, b.description, search) -
+        computeSearchRank(a.title, a.description, search);
+      if (rankDiff !== 0) return rankDiff;
+      return compareCreatedAtIdDesc(a, b);
+    });
+  }
+  return sortRows(rows, filters?.sort ?? "newest");
+}
+
 export async function listCatalog(
   filters?: CatalogListFilters,
 ): Promise<Awaited<ReturnType<typeof queryCatalog>>> {
+  const decodedCursor =
+    filters?.cursor !== undefined ? decodeCatalogCursor(filters.cursor) : undefined;
+  if (filters?.cursor !== undefined && !decodedCursor) {
+    throw new InvalidCursorError();
+  }
+
   const cacheKey = catalogCacheKey("list", filters);
   const cached = pageCache.get(cacheKey);
   if (cached !== undefined) {
@@ -388,16 +526,70 @@ export async function listCatalog(
   const filtered = applyCatalogFilters(rows, filters);
 
   const result = ((): Awaited<ReturnType<typeof queryCatalog>> => {
-    if (!filters) return filtered;
-    const sorted = filters.sort ? sortRows(filtered, filters.sort) : filtered;
-    if (filters.limit === undefined && filters.offset === undefined) return sorted;
+    const ordered = orderCatalogResults(filtered, filters);
+    if (decodedCursor) {
+      const afterCursor = applyCursorFilter(ordered, decodedCursor);
+      const limit = filters?.limit ?? CATALOG_DEFAULT_LIMIT;
+      return afterCursor.slice(0, limit);
+    }
+    if (!filters || (filters.limit === undefined && filters.offset === undefined)) return ordered;
     const offset = filters.offset ?? 0;
     const limit = filters.limit ?? CATALOG_DEFAULT_LIMIT;
-    return sorted.slice(offset, offset + limit);
+    return ordered.slice(offset, offset + limit);
   })();
 
   pageCache.set(cacheKey, result);
   return result;
+}
+
+/**
+ * Paginated catalog query supporting opaque keyset `cursor` pagination alongside
+ * backward-compatible `limit`/`offset` and weighted FTS ranking (#349).
+ */
+export async function listCatalogPage(
+  filters?: CatalogListFilters,
+): Promise<CatalogPage<Awaited<ReturnType<typeof queryCatalog>>[number]>> {
+  const decodedCursor =
+    filters?.cursor !== undefined ? decodeCatalogCursor(filters.cursor) : undefined;
+  if (filters?.cursor !== undefined && !decodedCursor) {
+    throw new InvalidCursorError();
+  }
+
+  const limit = filters?.limit ?? CATALOG_DEFAULT_LIMIT;
+  const offset = decodedCursor ? 0 : (filters?.offset ?? 0);
+
+  const rows = await getCachedCatalogRows();
+  const filtered = applyCatalogFilters(rows, filters);
+  const total = filtered.length;
+  const ordered = orderCatalogResults(filtered, filters);
+
+  let items: Awaited<ReturnType<typeof queryCatalog>>;
+  let hasMore: boolean;
+  let nextOffset: number | null = null;
+
+  if (decodedCursor) {
+    const afterCursor = applyCursorFilter(ordered, decodedCursor);
+    hasMore = afterCursor.length > limit;
+    items = afterCursor.slice(0, limit);
+  } else {
+    items = ordered.slice(offset, offset + limit);
+    hasMore = offset + items.length < total;
+    nextOffset = hasMore ? offset + items.length : null;
+  }
+
+  const lastItem = items[items.length - 1];
+  const nextCursor =
+    hasMore && lastItem ? encodeCatalogCursor(lastItem.createdAt, lastItem.id) : null;
+
+  return {
+    items,
+    total,
+    limit,
+    offset,
+    nextOffset,
+    nextCursor,
+    hasMore,
+  };
 }
 
 /** Total count of listed resources matching `filters`, ignoring limit/offset (#162). */

@@ -21,6 +21,10 @@ router.get("/registry/status", async (_req, res) => {
     });
   } catch (err) {
     getLogger().error({ err, event: "registry_status_failed" }, "GET /registry/status failed");
+    const retryAfter = (err as { retryAfter?: number } | null)?.retryAfter;
+    if (typeof retryAfter === "number" && retryAfter > 0) {
+      res.set("Retry-After", String(Math.ceil(retryAfter)));
+    }
     res.status(503).json({
       error: "registry_unavailable",
       message: "Unable to fetch registry status. Please try again later.",

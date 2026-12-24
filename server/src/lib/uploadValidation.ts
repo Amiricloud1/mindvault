@@ -9,6 +9,9 @@
  * written to storage.
  */
 
+import { createHash } from "crypto";
+import type { Readable } from "stream";
+
 /** Normalize common MIME aliases so equivalent types compare equal. */
 export function normalizeMimeType(mime: string): string {
   const m = (mime ?? "").toLowerCase().split(";")[0].trim();
@@ -138,4 +141,41 @@ export function validateUpload(
   }
 
   return { ok: true, contentType: declared };
+}
+
+export interface ContentDigest {
+  contentSha256: string;
+  byteSize: number;
+}
+
+/**
+ * Compute a streaming SHA-256 digest and byte count for a readable stream
+ * without buffering the whole payload in memory. The stream is consumed.
+ */
+export function computeStreamDigest(stream: Readable): Promise<ContentDigest> {
+  return new Promise((resolve, reject) => {
+    const hash = createHash("sha256");
+    let byteSize = 0;
+
+    stream.on("data", (chunk: Buffer | string) => {
+      const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+      byteSize += buf.length;
+      hash.update(buf);
+    });
+    stream.on("error", reject);
+    stream.on("end", () => {
+      resolve({ contentSha256: hash.digest("hex"), byteSize });
+    });
+  });
+}
+
+/**
+ * Compute a SHA-256 digest and byte count for an in-memory buffer. Used when
+ * the upload is already buffered (e.g. multer memory storage).
+ */
+export function computeBufferDigest(buffer: Buffer): ContentDigest {
+  return {
+    contentSha256: createHash("sha256").update(buffer).digest("hex"),
+    byteSize: buffer.length,
+  };
 }

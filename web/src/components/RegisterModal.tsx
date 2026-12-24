@@ -1,12 +1,15 @@
 /// <reference path="../types/freighter.d.ts" />
-import React, { useState } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { prepareRegisterTx, submitRegisterTx, RegistrationError } from "../api/resources.js";
 import { ModalDialog } from "./ModalDialog.js";
 import { getActiveWalletAdapter, type WalletAdapter } from "../lib/walletAdapter.js";
+import { maskApiKey, copySecretWithAutoClear } from "../lib/apiKeyStorage.js";
 
 interface RegisterModalProps {
   resourceId: string;
   apiKey: string;
+  /** Newly generated publisher API key, if issued during registration (#378). */
+  generatedApiKey?: string;
   walletAdapter?: WalletAdapter | null;
   onClose: () => void;
   onConfirmed: (txHash: string) => void;
@@ -17,6 +20,7 @@ type RegistrationState = "preparing" | "signing" | "submitting" | "success" | "f
 export function RegisterModal({
   resourceId,
   apiKey,
+  generatedApiKey,
   walletAdapter,
   onClose,
   onConfirmed,
@@ -28,6 +32,22 @@ export function RegisterModal({
   const [txHash, setTxHash] = useState<string>("");
   const [unsignedXdr, setUnsignedXdr] = useState<string>("");
   const [networkPassphrase, setNetworkPassphrase] = useState<string>("");
+  const [keyRevealed, setKeyRevealed] = useState(false);
+  const [keyCopied, setKeyCopied] = useState(false);
+  const cancelClipboardClearRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      cancelClipboardClearRef.current?.();
+    };
+  }, []);
+
+  async function handleCopyGeneratedKey() {
+    if (!generatedApiKey) return;
+    cancelClipboardClearRef.current?.();
+    cancelClipboardClearRef.current = await copySecretWithAutoClear(generatedApiKey, 30_000);
+    setKeyCopied(true);
+  }
 
   React.useEffect(() => {
     prepareTransaction();
@@ -157,6 +177,42 @@ export function RegisterModal({
             <p className="text-sm text-gray-600 dark:text-gray-300">
               Your resource has been registered on the Stellar blockchain.
             </p>
+            {generatedApiKey && (
+              <div className="space-y-2 rounded-lg border border-amber-200 bg-amber-50 p-3 dark:border-amber-800 dark:bg-amber-950/60">
+                <p className="text-xs font-medium text-amber-900 dark:text-amber-200">
+                  Generated API Key (masked by default — store securely; never saved to localStorage)
+                </p>
+                <div className="flex items-center gap-2">
+                  <code
+                    data-testid="generated-api-key"
+                    className="flex-1 truncate rounded bg-white px-2 py-1 font-mono text-xs text-gray-900 dark:bg-gray-900 dark:text-gray-100"
+                  >
+                    {keyRevealed ? generatedApiKey : maskApiKey(generatedApiKey)}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => setKeyRevealed((prev) => !prev)}
+                    aria-label={keyRevealed ? "Hide generated API key" : "Reveal generated API key"}
+                    className="rounded border border-amber-300 bg-white px-2 py-1 text-xs font-medium text-amber-900 hover:bg-amber-100 dark:border-amber-700 dark:bg-gray-800 dark:text-amber-200"
+                  >
+                    {keyRevealed ? "Hide" : "Reveal"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCopyGeneratedKey}
+                    aria-label="Copy generated API key"
+                    className="rounded border border-amber-300 bg-white px-2 py-1 text-xs font-medium text-amber-900 hover:bg-amber-100 dark:border-amber-700 dark:bg-gray-800 dark:text-amber-200"
+                  >
+                    Copy
+                  </button>
+                </div>
+                {keyCopied && (
+                  <p role="status" className="text-xs text-green-700 dark:text-green-400">
+                    Copied — clipboard will auto-clear in 30 seconds.
+                  </p>
+                )}
+              </div>
+            )}
             {txHash && (
               <a
                 href={getExplorerUrl(txHash)}

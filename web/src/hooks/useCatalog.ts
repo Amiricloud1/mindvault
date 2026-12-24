@@ -50,6 +50,9 @@ export function useCatalog<T>(filters: CatalogFilters) {
       setLoadMoreError(null);
       const result = await fetchCatalogWithCache(filters);
       if (requestId !== requestIdRef.current) return result.data as T[];
+    async (signal) => {
+      const result = await fetchCatalogWithCache(filters, { signal });
+      if (signal.aborted) return result.data as T[];
       setStale(result.stale);
       setSyncedAt(result.syncedAt);
       const page = result.data as unknown as CatalogPage<T> | T[];
