@@ -1,4 +1,4 @@
-import { and, eq, lt, sql } from "drizzle-orm";
+import { and, eq, lte, or, isNull, sql } from "drizzle-orm";
 import { db } from "../db/client.js";
 import { resources } from "../db/schema.js";
 import {
@@ -12,8 +12,9 @@ import { usdcToStroops } from "../utils/usdc.js";
 
 const WORKER_INTERVAL_MS = 60_000;
 const MAX_RETRY_ATTEMPTS = 3;
-
-const retryCounts = new Map<string, number>();
+const BASE_BACKOFF_MS = 60_000;
+const MAX_BACKOFF_MS = 30 * 60_000;
+const CLAIM_BATCH_SIZE = 25;
 
 let intervalHandle: ReturnType<typeof setInterval> | null = null;
 let stopped = false;
@@ -51,26 +52,58 @@ export async function stopRetryPendingWorker(): Promise<void> {
   if (activeTick) {
     await activeTick;
   }
-  retryCounts.clear();
+}
+
+export function computeBackoffMs(attempt: number, random: () => number = Math.random): number {
+  const exp = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * 2 ** Math.max(0, attempt - 1));
+  const jitter = exp * 0.2 * (random() * 2 - 1);
+  return Math.max(0, Math.round(exp + jitter));
+}
+
+function errorCodeFor(err: unknown): string {
+  const message = err instanceof Error ? err.message : String(err);
+  if (/timeout|timed out/i.test(message)) return "RPC_TIMEOUT";
+  if (/network|fetch|econn|socket/i.test(message)) return "RPC_NETWORK_ERROR";
+  if (/simulate|transaction/i.test(message)) return "TX_SUBMISSION_FAILED";
+  return "REGISTRATION_RETRY_FAILED";
 }
 
 async function tick(): Promise<void> {
   try {
-    const cutoff = sql`NOW() - INTERVAL '5 minutes'`;
+    const claimed = await db.transaction(async (tx) => {
+      const rows = await tx
+        .select()
+        .from(resources)
+        .where(
+          and(
+            eq(resources.onchainStatus, "pending"),
+            or(isNull(resources.nextRetryAt), lte(resources.nextRetryAt, sql`NOW()`)),
+          ),
+        )
+        .orderBy(resources.nextRetryAt)
+        .limit(CLAIM_BATCH_SIZE)
+        .for("update", { skipLocked: true });
 
-    const stuck = await db
-      .select()
-      .from(resources)
-      .where(and(eq(resources.onchainStatus, "pending"), lt(resources.createdAt, cutoff)));
+      if (rows.length === 0) return rows;
 
-    if (stuck.length === 0) return;
+      const now = new Date();
+      const leaseUntil = new Date(now.getTime() + WORKER_INTERVAL_MS);
+      await tx
+        .update(resources)
+        .set({ nextRetryAt: leaseUntil })
+        .where(sql`${resources.id} IN (${sql.join(rows.map((r) => sql`${r.id}`), sql`, `)})`);
+
+      return rows;
+    });
+
+    if (claimed.length === 0) return;
 
     getLogger().info(
-      { event: "retry_worker_tick", stuckCount: stuck.length },
-      "found stuck resources to retry",
+      { event: "retry_worker_tick", stuckCount: claimed.length },
+      "claimed stuck resources to retry",
     );
 
-    for (const resource of stuck) {
+    for (const resource of claimed) {
       if (stopped) break;
       await retryResource(resource);
     }
@@ -81,6 +114,7 @@ async function tick(): Promise<void> {
 
 async function retryResource(resource: typeof resources.$inferSelect): Promise<void> {
   const log = getLogger().child({ resourceId: resource.id });
+  const attempts = (resource.retryCount ?? 0) + 1;
 
   try {
     const exists = await resourceExists(resource.id);
@@ -91,14 +125,10 @@ async function retryResource(resource: typeof resources.$inferSelect): Promise<v
       );
       await db
         .update(resources)
-        .set({ onchainStatus: "registered" })
+        .set({ onchainStatus: "registered", retryCount: attempts, lastErrorCode: null })
         .where(eq(resources.id, resource.id));
-      retryCounts.delete(resource.id);
       return;
     }
-
-    const attempts = (retryCounts.get(resource.id) ?? 0) + 1;
-    retryCounts.set(resource.id, attempts);
 
     if (attempts > MAX_RETRY_ATTEMPTS) {
       log.warn(
@@ -107,9 +137,12 @@ async function retryResource(resource: typeof resources.$inferSelect): Promise<v
       );
       await db
         .update(resources)
-        .set({ onchainStatus: "failed" })
+        .set({
+          onchainStatus: "failed",
+          retryCount: attempts,
+          lastErrorCode: "MAX_RETRIES_EXCEEDED",
+        })
         .where(eq(resources.id, resource.id));
-      retryCounts.delete(resource.id);
       return;
     }
 
@@ -147,32 +180,47 @@ async function retryResource(resource: typeof resources.$inferSelect): Promise<v
       .update(resources)
       .set({
         onchainStatus: "registered",
+        retryCount: attempts,
+        lastErrorCode: null,
         ...(txHash ? { onchainTxHash: txHash } : {}),
       })
       .where(eq(resources.id, resource.id));
 
-    retryCounts.delete(resource.id);
     log.info(
       { event: "retry_success", txHash: txHash || undefined },
       "on-chain registration retry succeeded",
     );
   } catch (err: any) {
+    const code = errorCodeFor(err);
     log.error(
-      { event: "retry_error", err: err?.message ?? String(err) },
+      { event: "retry_error", err: err?.message ?? String(err), code },
       "on-chain registration retry failed",
     );
 
-    const attempts = retryCounts.get(resource.id) ?? 1;
-    if (attempts > MAX_RETRY_ATTEMPTS) {
+    if (attempts >= MAX_RETRY_ATTEMPTS) {
       log.warn(
-        { event: "retry_exhausted_on_error", attempts: attempts - 1 },
+        { event: "retry_exhausted_on_error", attempts, code },
         "max retry attempts exhausted after error; marking as failed",
       );
       await db
         .update(resources)
-        .set({ onchainStatus: "failed" })
+        .set({
+          onchainStatus: "failed",
+          retryCount: attempts,
+          lastErrorCode: code,
+        })
         .where(eq(resources.id, resource.id));
-      retryCounts.delete(resource.id);
+      return;
     }
+
+    const backoffMs = computeBackoffMs(attempts);
+    await db
+      .update(resources)
+      .set({
+        retryCount: attempts,
+        lastErrorCode: code,
+        nextRetryAt: new Date(Date.now() + backoffMs),
+      })
+      .where(eq(resources.id, resource.id));
   }
 }

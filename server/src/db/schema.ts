@@ -67,6 +67,10 @@ export const resources = pgTable(
     storagePath: text("storage_path"),
     thumbnailPath: text("thumbnail_path"),
     contentHash: text("content_hash"),
+    // Streaming SHA-256 digest of the uploaded file bytes (#351).
+    contentSha256: text("content_sha256"),
+    // Exact byte length of the uploaded file (#351).
+    byteSize: bigint("byte_size", { mode: "number" }),
     externalUrl: text("external_url"),
     mimeType: text("mime_type"),
     verificationStatus: verificationStatusEnum("verification_status").notNull().default("pending"),
@@ -74,6 +78,10 @@ export const resources = pgTable(
     listed: boolean("listed").notNull().default(false),
     onchainStatus: onchainStatusEnum("onchain_status").notNull().default("none"),
     onchainTxHash: text("onchain_tx_hash"),
+    // Retry state for the pending on-chain registration worker (#353).
+    retryCount: integer("retry_count").notNull().default(0),
+    nextRetryAt: timestamp("next_retry_at"),
+    lastErrorCode: text("last_error_code"),
     tags: jsonb("tags").$type<string[]>().notNull().default([]),
     // Weighted full-text search vector: title (A) ranked above description (B) (#349).
     searchVector: tsvector("search_vector").generatedAlwaysAs(
@@ -101,6 +109,11 @@ export const resources = pgTable(
     // Verification-status filters that aren't anchored to `listed` can't use the
     // composite catalog index, so they get their own (#285).
     verificationStatusIdx: index("idx_resources_verification_status").on(table.verificationStatus),
+    // Pending on-chain registrations are claimed by status + next_retry_at (#353).
+    onchainRetryIdx: index("idx_resources_onchain_retry").on(
+      table.onchainStatus,
+      table.nextRetryAt,
+    ),
   }),
 );
 

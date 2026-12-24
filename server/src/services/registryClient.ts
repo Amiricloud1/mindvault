@@ -29,19 +29,142 @@ export type { Resource, PaymentReceipt, PurchaseReceiptAnchor };
 export { NETWORK_PASSPHRASE, keypair as registryKeypair, usdcToStroops };
 export type { Resource };
 
+// ---------------------------------------------------------------------------
+// Single-flight TTL cache + circuit breaker for read-only Soroban RPC calls
+// ---------------------------------------------------------------------------
+
+const READ_CACHE_TTL_MS = Number(process.env.REGISTRY_READ_CACHE_TTL_MS ?? 5_000);
+const BREAKER_FAILURE_THRESHOLD = Number(process.env.REGISTRY_BREAKER_FAILURE_THRESHOLD ?? 5);
+const BREAKER_BASE_BACKOFF_MS = Number(process.env.REGISTRY_BREAKER_BASE_BACKOFF_MS ?? 1_000);
+const BREAKER_MAX_BACKOFF_MS = Number(process.env.REGISTRY_BREAKER_MAX_BACKOFF_MS ?? 30_000);
+
+type BreakerState = "closed" | "open" | "half-open";
+
+interface CacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+const readCache = new Map<string, CacheEntry<unknown>>();
+const inFlight = new Map<string, Promise<unknown>>();
+
+let breakerState: BreakerState = "closed";
+let consecutiveFailures = 0;
+let breakerOpenedAt = 0;
+let breakerBackoffMs = BREAKER_BASE_BACKOFF_MS;
+let halfOpenProbeInFlight = false;
+
+/**
+ * Error thrown when the circuit breaker is open. Callers should map this to
+ * HTTP 503 Service Unavailable with a Retry-After header.
+ */
+export class CircuitOpenError extends Error {
+  readonly retryAfterSeconds: number;
+  constructor(retryAfterSeconds: number) {
+    super("Soroban RPC circuit breaker is open");
+    this.name = "CircuitOpenError";
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
+
+function breakerRetryAfterSeconds(): number {
+  const remaining = breakerOpenedAt + breakerBackoffMs - Date.now();
+  return Math.max(1, Math.ceil(remaining / 1000));
+}
+
+function recordBreakerSuccess(): void {
+  consecutiveFailures = 0;
+  breakerBackoffMs = BREAKER_BASE_BACKOFF_MS;
+  halfOpenProbeInFlight = false;
+  if (breakerState !== "closed") {
+    breakerState = "closed";
+    getLogger().info({ event: "registry_breaker_closed" }, "Soroban RPC circuit breaker closed");
+  }
+}
+
+function recordBreakerFailure(): void {
+  halfOpenProbeInFlight = false;
+  consecutiveFailures += 1;
+  if (breakerState === "half-open" || consecutiveFailures >= BREAKER_FAILURE_THRESHOLD) {
+    breakerState = "open";
+    breakerOpenedAt = Date.now();
+    breakerBackoffMs = Math.min(breakerBackoffMs * 2, BREAKER_MAX_BACKOFF_MS);
+    getLogger().warn(
+      { event: "registry_breaker_open", failures: consecutiveFailures, backoffMs: breakerBackoffMs },
+      "Soroban RPC circuit breaker opened",
+    );
+  }
+}
+
+function assertBreakerAllowsCall(): void {
+  if (breakerState === "closed") return;
+  if (breakerState === "open") {
+    if (Date.now() >= breakerOpenedAt + breakerBackoffMs) {
+      breakerState = "half-open";
+      halfOpenProbeInFlight = false;
+    } else {
+      throw new CircuitOpenError(breakerRetryAfterSeconds());
+    }
+  }
+  if (breakerState === "half-open") {
+    if (halfOpenProbeInFlight) {
+      throw new CircuitOpenError(breakerRetryAfterSeconds());
+    }
+    halfOpenProbeInFlight = true;
+  }
+}
+
+/**
+ * Execute a read-only Soroban RPC call with single-flight deduplication, a
+ * short TTL cache, and circuit-breaker protection.
+ */
+async function cachedRead<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const now = Date.now();
+  const cached = readCache.get(key) as CacheEntry<T> | undefined;
+  if (cached && cached.expiresAt > now) {
+    return cached.value;
+  }
+
+  const existing = inFlight.get(key) as Promise<T> | undefined;
+  if (existing) {
+    return existing;
+  }
+
+  assertBreakerAllowsCall();
+
+  const promise = (async () => {
+    try {
+      const value = await fn();
+      recordBreakerSuccess();
+      readCache.set(key, { value, expiresAt: Date.now() + READ_CACHE_TTL_MS });
+      return value;
+    } catch (err) {
+      recordBreakerFailure();
+      throw err;
+    } finally {
+      inFlight.delete(key);
+    }
+  })();
+
+  inFlight.set(key, promise);
+  return promise;
+}
+
 /**
  * Fetch a resource from the on-chain vault registry.
  * Returns the parsed Resource (creator, price, metadata) or null if not found.
  */
 export async function getResource(id: string): Promise<Resource | null> {
-  const tx = await registryClient.get({ id });
-  const result = tx.result;
-  if (result.isErr()) {
-    const err = result.unwrapErr();
-    if (err.message === Errors[2].message) return null; // NotFound
-    throw new Error(`Contract error: ${err.message}`);
-  }
-  return result.unwrap();
+  return cachedRead(`resource:${id}`, async () => {
+    const tx = await registryClient.get({ id });
+    const result = tx.result;
+    if (result.isErr()) {
+      const err = result.unwrapErr();
+      if (err.message === Errors[2].message) return null; // NotFound
+      throw new Error(`Contract error: ${err.message}`);
+    }
+    return result.unwrap();
+  });
 }
 
 /**
@@ -60,8 +183,10 @@ export async function getResourcePage(start: number, limit: number): Promise<Res
  * Total number of resources ever registered on-chain.
  */
 export async function resourceCount(): Promise<number> {
-  const tx = await registryClient.count();
-  return Number(tx.result);
+  return cachedRead("count", async () => {
+    const tx = await registryClient.count();
+    return Number(tx.result);
+  });
 }
 
 /**
@@ -253,96 +378,25 @@ export async function submitSignedTx(signedXdr: string): Promise<{
           event: "onchain_submit",
           phase: "send",
           success: false,
-          error: result.error.message || "Transaction submission failed",
+          error: result.error.message,
         },
-        "signed transaction submission failed",
+        "on-chain transaction submission failed",
       );
-      return {
-        txHash: "",
-        success: false,
-        error: result.error.message || "Transaction submission failed",
-      };
+      return { txHash: "", success: false, error: result.error.message };
     }
 
-    const txHash = result.result.hash;
+    const txHash = result.result?.hash ?? "";
     getLogger().info(
-      { event: "onchain_submit", phase: "sent", txHash },
-      "signed transaction submitted",
+      { event: "onchain_submit", phase: "send", txHash, success: true },
+      "on-chain transaction submitted",
     );
-
-    // Poll for transaction result with timeout
-    const maxAttempts = 30; // 30 seconds timeout
-    const pollInterval = 1000; // 1 second
-
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      await new Promise((resolve) => setTimeout(resolve, pollInterval));
-
-      const statusResponse = await fetch(server, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          method: "getTransaction",
-          params: {
-            hash: txHash,
-          },
-        }),
-      });
-
-      const statusResult = await statusResponse.json();
-
-      if (statusResult.error) {
-        // Transaction not found yet, continue polling
-        continue;
-      }
-
-      const status = statusResult.result.status;
-
-      if (status === "SUCCESS") {
-        getLogger().info(
-          { event: "onchain_submit", phase: "confirmed", txHash, success: true },
-          "signed transaction confirmed on-chain",
-        );
-        return {
-          txHash,
-          success: true,
-        };
-      } else if (status === "FAILED") {
-        getLogger().warn(
-          { event: "onchain_submit", phase: "confirmed", txHash, success: false },
-          "signed transaction failed on-chain",
-        );
-        return {
-          txHash,
-          success: false,
-          error: "Transaction failed on-chain",
-        };
-      }
-      // If status is still PENDING, continue polling
-    }
-
-    // Timeout reached
+    return { txHash, success: true };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
     getLogger().warn(
-      { event: "onchain_submit", phase: "timeout", txHash, success: false },
-      "signed transaction confirmation timed out",
+      { event: "onchain_submit", phase: "send", success: false, error: message },
+      "on-chain transaction submission failed",
     );
-    return {
-      txHash,
-      success: false,
-      error: "Transaction polling timeout - status unknown",
-    };
-  } catch (error) {
-    getLogger().error(
-      { event: "onchain_submit", phase: "error", err: error },
-      "signed transaction submit failed",
-    );
-    return {
-      txHash: "",
-      success: false,
-      error: error instanceof Error ? error.message : "Unknown error occurred",
-    };
+    return { txHash: "", success: false, error: message };
   }
 }

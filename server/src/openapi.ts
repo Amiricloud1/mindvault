@@ -1,446 +1,136 @@
-/**
- * OpenAPI 3.1.0 specification for the MindVault server.
- * Served as JSON with ETag caching at GET /openapi.json and browsable via Swagger UI at GET /docs.
- *
- * Verified automatically against registered Express routes and response payloads
- * by `server/src/openapi.contract.test.ts`.
- */
-export const openApiSpec = {
-  openapi: "3.1.0",
-  info: {
-    title: "MindVault API",
-    version: "1.0.0",
-    description:
-      "A marketplace where humans and AI agents publish and trade digital resources via HTTP 402 payments on Stellar.\n\n" +
-      "**Optional request signatures:** When the server has `REQUIRE_REQUEST_SIGNATURE=true`, publisher mutations (POST/DELETE on `/resources/*`) must include `X-Timestamp` and `X-Signature` headers. See `docs/request-signature.md`.",
-    license: { name: "MIT" },
-  },
-  servers: [{ url: "/", description: "Current server" }],
-  tags: [
-    { name: "Health", description: "Liveness and readiness probes" },
-    { name: "Publishers", description: "Publisher registration and profile management" },
-    { name: "Webhooks", description: "Publisher event webhooks and delivery tracking" },
-    { name: "Resources", description: "Resource publishing, browsing, and access" },
-    { name: "Payments", description: "Payment receipts and buyer payment history" },
-    { name: "Registry", description: "On-chain Soroban vault-registry" },
-    { name: "Verify", description: "AI content originality verification (x402 paywalled)" },
-    { name: "Observability", description: "Prometheus metrics and API documentation" },
-  ],
-  components: {
-    securitySchemes: {
-      ApiKeyAuth: {
-        type: "apiKey",
-        in: "header",
-        name: "x-api-key",
-        description: "Publisher API key returned on registration",
-      },
-      RequestSignature: {
-        type: "apiKey",
-        in: "header",
-        name: "X-Signature",
-        description:
-          "Optional HMAC-SHA256 hex digest over method, path, timestamp, and body (required when REQUIRE_REQUEST_SIGNATURE is enabled). " +
-          "Pair with X-Timestamp (unix seconds). The API key is the HMAC secret. See docs/request-signature.md.",
-      },
-      X402Payment: {
-        type: "apiKey",
-        in: "header",
-        name: "X-Payment",
-        description: "Base64-encoded x402 payment payload",
-      },
-      MetricsBearerAuth: {
-        type: "http",
-        scheme: "bearer",
-        description: "Optional bearer token configured via METRICS_TOKEN for scraping /metrics",
-      },
-    },
-    schemas: {
-      Error: {
-        type: "object",
-        properties: {
-          error: { type: ["string", "object"], examples: ["Resource not found"] },
-          message: { type: "string" },
-          detail: { type: "string" },
-          code: { type: "string" },
-        },
-        required: ["error"],
-      },
-      RateLimitError: {
-        type: "object",
-        properties: {
-          error: { type: "string", examples: ["Too many requests"] },
-          code: { type: "string", examples: ["RATE_LIMITED"] },
-          retryAfterSeconds: { type: "integer", examples: [60] },
-        },
-        required: ["error", "code", "retryAfterSeconds"],
-      },
-      HealthResponse: {
-        type: "object",
-        required: ["status", "service", "timestamp"],
-        properties: {
-          status: { type: "string", enum: ["ok"] },
-          service: { type: "string", examples: ["mindvault"] },
-          timestamp: { type: "string", format: "date-time" },
-        },
-      },
-      DependencyCheck: {
-        type: "object",
-        required: ["status", "latencyMs"],
-        properties: {
-          status: { type: "string", enum: ["ok", "error"] },
-          latencyMs: { type: "number", minimum: 0 },
-          error: { type: "string" },
-          details: { type: "object" },
-        },
-      },
-      ReadinessResponse: {
-        type: "object",
-        required: ["status", "service", "timestamp"],
-        properties: {
-          status: { type: "string", enum: ["ok", "error", "shutting_down"] },
-          service: { type: "string", examples: ["mindvault"] },
-          checks: {
-            type: "object",
-            properties: {
-              database: { $ref: "#/components/schemas/DependencyCheck" },
-              sorobanRpc: { $ref: "#/components/schemas/DependencyCheck" },
-            },
-          },
-          timestamp: { type: "string", format: "date-time" },
-        },
-      },
-      Publisher: {
-        type: "object",
-        required: ["id", "name", "email", "walletAddress", "createdAt"],
-        properties: {
-          id: { type: "string" },
-          name: { type: "string" },
-          email: { type: "string", format: "email" },
-          walletAddress: { type: "string" },
-          createdAt: { type: "string", format: "date-time" },
-        },
-      },
-      PublisherRegisterRequest: {
-        type: "object",
-        required: ["name", "email", "walletAddress"],
-        properties: {
-          name: { type: "string", examples: ["Alice"] },
-          email: { type: "string", format: "email", examples: ["alice@example.com"] },
-          walletAddress: {
-            type: "string",
-            examples: ["GABC...XYZ"],
-            description: "Stellar wallet address",
-          },
-        },
-      },
-      PublisherRegisterResponse: {
-        allOf: [
-          { $ref: "#/components/schemas/Publisher" },
-          {
-            type: "object",
-            required: ["apiKey"],
-            properties: {
-              apiKey: {
-                type: "string",
-                description: "Shown once — store it securely",
-              },
-            },
-          },
-        ],
-      },
-      PublisherWebhook: {
-        type: "object",
-        required: ["id", "publisherId", "url", "secretPreview", "events", "enabled", "createdAt"],
-        properties: {
-          id: { type: "string" },
-          publisherId: { type: "string" },
-          url: { type: "string", format: "uri" },
-          secretPreview: { type: "string" },
-          events: {
-            type: "array",
-            items: {
-              type: "string",
-              enum: ["resource.purchased", "resource.verified", "resource.flagged"],
-            },
-          },
-          enabled: { type: "boolean" },
-          createdAt: { type: "string", format: "date-time" },
-          updatedAt: { type: "string", format: "date-time" },
-        },
-      },
-      PublisherWebhookCreated: {
-        allOf: [
-          { $ref: "#/components/schemas/PublisherWebhook" },
-          {
-            type: "object",
-            required: ["secret"],
-            properties: {
-              secret: {
-                type: "string",
-                description: "HMAC-SHA256 signing secret shown once upon creation",
-              },
-            },
-          },
-        ],
-      },
-      WebhookCreateRequest: {
-        type: "object",
-        required: ["url", "events"],
-        properties: {
-          url: { type: "string", format: "uri", description: "Public HTTPS webhook endpoint" },
-          events: {
-            type: "array",
-            minItems: 1,
-            items: {
-              type: "string",
-              enum: ["resource.purchased", "resource.verified", "resource.flagged"],
-            },
-          },
-          enabled: { type: "boolean", default: true },
-        },
-      },
-      WebhookAttemptResult: {
-        type: "object",
-        required: ["deliveryId", "status", "attempts", "statusCode", "error"],
-        properties: {
-          deliveryId: { type: "string" },
-          status: { type: "string", enum: ["delivered", "retrying", "dead_letter"] },
-          attempts: { type: "integer", minimum: 1 },
-          statusCode: { type: ["integer", "null"] },
-          error: { type: ["string", "null"] },
-        },
-      },
-      WebhookDelivery: {
-        type: "object",
-        required: [
-          "id",
-          "webhookId",
-          "publisherId",
-          "eventType",
-          "status",
-          "attempts",
-          "maxAttempts",
-        ],
-        properties: {
-          id: { type: "string" },
-          webhookId: { type: "string" },
-          publisherId: { type: "string" },
-          eventType: { type: "string" },
-          payload: { type: "object" },
-          status: { type: "string", enum: ["pending", "delivered", "retrying", "dead_letter"] },
-          attempts: { type: "integer", minimum: 0 },
-          maxAttempts: { type: "integer", minimum: 1 },
-          lastStatusCode: { type: ["integer", "null"] },
-          lastError: { type: ["string", "null"] },
-          nextAttemptAt: { type: ["string", "null"], format: "date-time" },
-          deliveredAt: { type: ["string", "null"], format: "date-time" },
-          deadLetteredAt: { type: ["string", "null"], format: "date-time" },
-          createdAt: { type: "string", format: "date-time" },
-          updatedAt: { type: "string", format: "date-time" },
-        },
-      },
-      Resource: {
-        type: "object",
-        required: ["id", "title"],
-        properties: {
-          id: { type: "string" },
-          publisherId: { type: "string" },
-          title: { type: "string" },
-          description: { type: ["string", "null"] },
-          price: { type: "string", examples: ["0.50"] },
-          walletAddress: { type: "string" },
-          resourceType: { type: "string", enum: ["file", "link"] },
-          mimeType: { type: ["string", "null"] },
-          verificationStatus: {
-            type: "string",
-            enum: ["pending", "verified", "rejected", "skipped"],
-          },
-          verificationId: { type: ["string", "null"] },
-          listed: { type: "boolean" },
-          onchainStatus: { type: "string", enum: ["none", "pending", "registered", "failed"] },
-          onchainTxHash: { type: ["string", "null"] },
-          tags: { type: "array", items: { type: "string" } },
-          contentHash: {
-            type: ["string", "null"],
-            description:
-              "SHA-256 content integrity anchor recorded in the on-chain registry metadata; null when no anchor is available.",
-          },
-          accessUrl: { type: "string", format: "uri" },
-          thumbnailUrl: { type: "string", format: "uri" },
-          createdAt: { type: "string", format: "date-time" },
-        },
-      },
-      PaymentReceipt: {
-        type: "object",
-        required: ["id", "resourceId", "amount", "payerAddress", "recipientAddress", "paidAt"],
-        properties: {
-          id: { type: "string" },
-          resourceId: { type: "string" },
-          amount: { type: "string", examples: ["0.50"] },
-          payerAddress: { type: "string" },
-          recipientAddress: { type: "string" },
-          paidAt: { type: "string", format: "date-time" },
-        },
-      },
-      VerificationResult: {
-        type: "object",
-        properties: {
-          isOriginal: { type: "boolean" },
-          confidence: { type: "number", minimum: 0, maximum: 1 },
-          flags: {
-            type: "array",
-            items: { type: "string" },
-          },
-          usage: {
-            type: "object",
-            description: "Model token usage and estimated cost for this verification",
-            properties: {
-              promptTokens: { type: "integer" },
-              completionTokens: { type: "integer" },
-              totalTokens: { type: "integer" },
-              estimatedCostUsd: { type: "number" },
-            },
-          },
-        },
-      },
-      AgentStatusResponse: {
-        type: "object",
-        required: ["agent", "stats", "usage", "recentActivity"],
-        properties: {
-          agent: {
-            type: "object",
-            properties: {
-              name: { type: "string" },
-              walletAddress: { type: "string" },
-              network: { type: "string" },
-              endpoint: { type: "string", format: "uri" },
-              pricePerVerification: { type: "string" },
-              currency: { type: "string" },
-              status: { type: "string" },
-            },
-          },
-          stats: {
-            type: "object",
-            properties: {
-              totalVerifications: { type: "integer" },
-              verified: { type: "integer" },
-              rejected: { type: "integer" },
-              totalEarned: { type: "string" },
-              avgConfidence: { type: "string" },
-            },
-          },
-          usage: {
-            type: "object",
-            description: "Aggregate model token usage and estimated spend across all verifications",
-            properties: {
-              totalPromptTokens: { type: "integer" },
-              totalCompletionTokens: { type: "integer" },
-              totalTokens: { type: "integer" },
-              estimatedCostUsd: { type: "string" },
-              model: { type: "string" },
-            },
-          },
-          recentActivity: {
-            type: "array",
-            items: {
-              type: "object",
-              properties: {
-                id: { type: "string" },
-                resourceTitle: { type: "string" },
-                isOriginal: { type: "boolean" },
-                confidence: { type: "number" },
-                flags: { type: "array", items: { type: "string" } },
-                checkedAt: { type: "string", format: "date-time" },
-              },
-            },
-          },
-        },
-      },
-      RegistryStatusResponse: {
-        type: "object",
-        required: ["contractId", "network", "resourceCount"],
-        properties: {
-          contractId: { type: "string" },
-          network: { type: "string", examples: ["testnet"] },
-          resourceCount: { type: "integer", minimum: 0 },
-        },
-      },
-      UnsignedTxResponse: {
-        type: "object",
-        required: ["unsignedXdr", "networkPassphrase"],
-        properties: {
-          unsignedXdr: {
-            type: "string",
-            description: "Base64-encoded unsigned Stellar transaction",
-          },
-          networkPassphrase: { type: "string" },
-        },
-      },
-    },
-  },
-  paths: {
-    // ── Health ──────────────────────────────────────────────────────────────
-    "/health": {
-      get: {
-        tags: ["Health"],
-        summary: "Liveness probe",
-        operationId: "getHealth",
-        responses: {
-          "200": {
-            description: "Service is alive",
-            content: {
-              "application/json": { schema: { $ref: "#/components/schemas/HealthResponse" } },
-            },
-          },
-        },
-      },
-    },
-    "/health/ready": {
-      get: {
-        tags: ["Health"],
-        summary: "Readiness probe",
-        operationId: "getHealthReady",
-        description:
-          "Checks database and Soroban RPC connectivity. Immediately returns 503 when shutting down.",
-        responses: {
-          "200": {
-            description: "All dependencies healthy",
-            content: {
-              "application/json": { schema: { $ref: "#/components/schemas/ReadinessResponse" } },
-            },
-          },
-          "503": {
-            description: "Service shutting down or one or more dependencies unavailable",
-            content: {
-              "application/json": { schema: { $ref: "#/components/schemas/ReadinessResponse" } },
-            },
-          },
-        },
-      },
-    },
-    "/ready": {
-      get: {
-        tags: ["Health"],
-        summary: "Readiness probe alias",
-        operationId: "getReady",
-        description: "Alias for /health/ready. Immediately returns 503 during graceful shutdown.",
-        responses: {
-          "200": {
-            description: "All dependencies healthy",
-            content: {
-              "application/json": { schema: { $ref: "#/components/schemas/ReadinessResponse" } },
-            },
-          },
-          "503": {
-            description: "Service shutting down or one or more dependencies unavailable",
-            content: {
-              "application/json": { schema: { $ref: "#/components/schemas/ReadinessResponse" } },
-            },
-          },
-        },
-      },
-    },
+import { Router, Request, Response } from 'express';
+import { z } from 'zod';
+import { db } from '../db/client';
+import { payments } from '../db/schema';
+import { eq } from 'drizzle-orm';
+import { createHash, createPublicKey, verify as cryptoVerify, KeyObject } from 'crypto';
+import { logger } from '../lib/logger';
 
+const router = Router();
+
+const SIGNATURE_ALG = 'ed25519';
+
+/**
+ * Canonical JSON serialization: keys sorted lexicographically, no whitespace.
+ * Deterministic across runtimes so signatures can be verified offline.
+ */
+export function canonicalize(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return '[' + value.map(canonicalize).join(',') + ']';
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalize(obj[k])).join(',') + '}';
+}
+
+export interface ReceiptPayload {
+  paymentId: string;
+  resourceId: string;
+  payer: string;
+  recipient: string;
+  amountStroops: string;
+  txHash: string;
+  settledAt: string;
+}
+
+export interface SignedReceipt extends ReceiptPayload {
+  signature: string;
+  signerPublicKey: string;
+  signatureAlg: string;
+}
+
+function getSigningKey(): { privateKey: KeyObject; publicKey: KeyObject } {
+  const raw = process.env.PLATFORM_SIGNING_KEY;
+  if (!raw) {
+    throw new Error('PLATFORM_SIGNING_KEY is not configured');
+  }
+  // Accept either a PEM private key or a base64-encoded 32-byte seed.
+  if (raw.includes('BEGIN')) {
+    const privateKey = createPrivateKeyFromPem(raw);
+    const publicKey = createPublicKey(privateKey);
+    return { privateKey, publicKey };
+  }
+  const seed = Buffer.from(raw, 'base64');
+  const privateKey = createPrivateKeyFromSeed(seed);
+  const publicKey = createPublicKey(privateKey);
+  return { privateKey, publicKey };
+}
+
+function createPrivateKeyFromPem(pem: string): KeyObject {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { createPrivateKey } = require('crypto');
+  return createPrivateKey(pem);
+}
+
+function createPrivateKeyFromSeed(seed: Buffer): KeyObject {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { createPrivateKey } = require('crypto');
+  // PKCS#8 wrapper for a raw Ed25519 seed.
+  const prefix = Buffer.from('302e020100300506032b657004220420', 'hex');
+  const der = Buffer.concat([prefix, seed]);
+  return createPrivateKey({ key: der, format: 'der', type: 'pkcs8' });
+}
+
+function signPayload(payload: ReceiptPayload): { signature: string; signerPublicKey: string } {
+  const { privateKey, publicKey } = getSigningKey();
+  const message = Buffer.from(canonicalize(payload), 'utf8');
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { sign } = require('crypto');
+  const sig = sign(null, message, privateKey);
+  const pubDer = publicKey.export({ format: 'der', type: 'spki' });
+  return {
+    signature: sig.toString('base64'),
+    signerPublicKey: pubDer.toString('base64'),
+  };
+}
+
+/**
+ * Offline verification helper. Verifies that the signature is valid for the
+ * canonicalized receipt fields and that no field has been tampered with.
+ */
+export function verifyReceipt(receipt: SignedReceipt): boolean {
+  try {
+    const { signature, signerPublicKey, signatureAlg, ...payload } = receipt;
+    if (signatureAlg !== SIGNATURE_ALG) return false;
+    const pubDer = Buffer.from(signerPublicKey, 'base64');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { createPublicKey, verify } = require('crypto');
+    const publicKey = createPublicKey({ key: pubDer, format: 'der', type: 'spki' });
+    const message = Buffer.from(canonicalize(payload), 'utf8');
+    const sig = Buffer.from(signature, 'base64');
+    return verify(null, message, publicKey, sig);
+  } catch {
+    return false;
+  }
+}
+
+const verifyReceiptSchema = z.object({
+  paymentId: z.string(),
+  resourceId: z.string(),
+  payer: z.string(),
+  recipient: z.string(),
+  amountStroops: z.string(),
+  txHash: z.string(),
+  settledAt: z.string(),
+  signature: z.string(),
+  signerPublicKey: z.string(),
+  signatureAlg: z.string(),
+});
+
+router.get('/:id/receipt', async (req: Request, res: Response) => {
+  try {
+    const [payment] = await db
+      .select()
+      .from(payments)
+      .where(eq(payments.id, req.params.id))
+      .limit(1);
+
+    if (!payment) {
+      return res.status(404).json({ error: 'Payment not found' });
+    }
     // ── Publishers ──────────────────────────────────────────────────────────
     "/publishers/challenge": {
       get: {
@@ -712,942 +402,41 @@ export const openApiSpec = {
       },
     },
 
-    // ── Webhooks ────────────────────────────────────────────────────────────
-    "/publishers/me/webhooks": {
-      post: {
-        tags: ["Webhooks"],
-        summary: "Register a publisher event webhook",
-        operationId: "createPublisherWebhook",
-        security: [{ ApiKeyAuth: [] }],
-        requestBody: {
-          required: true,
-          content: {
-            "application/json": {
-              schema: { $ref: "#/components/schemas/WebhookCreateRequest" },
-            },
-          },
-        },
-        responses: {
-          "201": {
-            description: "Webhook registered — signing secret shown once",
-            content: {
-              "application/json": {
-                schema: { $ref: "#/components/schemas/PublisherWebhookCreated" },
-              },
-            },
-          },
-          "400": {
-            description: "Invalid payload or URL blocked by SSRF guard",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-          "401": {
-            description: "Unauthorized",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-        },
-      },
-      get: {
-        tags: ["Webhooks"],
-        summary: "List publisher webhooks",
-        operationId: "listPublisherWebhooks",
-        security: [{ ApiKeyAuth: [] }],
-        responses: {
-          "200": {
-            description: "Array of registered webhooks",
-            content: {
-              "application/json": {
-                schema: {
-                  type: "array",
-                  items: { $ref: "#/components/schemas/PublisherWebhook" },
-                },
-              },
-            },
-          },
-          "401": {
-            description: "Unauthorized",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-        },
-      },
-    },
-    "/publishers/me/webhooks/{id}": {
-      delete: {
-        tags: ["Webhooks"],
-        summary: "Delete a publisher webhook",
-        operationId: "deletePublisherWebhook",
-        security: [{ ApiKeyAuth: [] }],
-        parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
-        responses: {
-          "200": {
-            description: "Webhook deleted",
-            content: {
-              "application/json": {
-                schema: {
-                  type: "object",
-                  required: ["message", "id"],
-                  properties: {
-                    message: { type: "string" },
-                    id: { type: "string" },
-                  },
-                },
-              },
-            },
-          },
-          "401": {
-            description: "Unauthorized",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-          "404": {
-            description: "Webhook not found",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-        },
-      },
-    },
-    "/publishers/me/webhooks/{id}/test": {
-      post: {
-        tags: ["Webhooks"],
-        summary: "Trigger a signed test delivery to a publisher webhook",
-        operationId: "testPublisherWebhook",
-        security: [{ ApiKeyAuth: [] }],
-        parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
-        responses: {
-          "200": {
-            description: "Test delivery attempt result",
-            content: {
-              "application/json": {
-                schema: { $ref: "#/components/schemas/WebhookAttemptResult" },
-              },
-            },
-          },
-          "401": {
-            description: "Unauthorized",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-          "404": {
-            description: "Webhook not found",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-        },
-      },
-    },
-    "/publishers/me/webhooks/{id}/deliveries": {
-      get: {
-        tags: ["Webhooks"],
-        summary: "List recent webhook deliveries and dead-letter records",
-        operationId: "listWebhookDeliveries",
-        security: [{ ApiKeyAuth: [] }],
-        parameters: [
-          { name: "id", in: "path", required: true, schema: { type: "string" } },
-          {
-            name: "limit",
-            in: "query",
-            required: false,
-            schema: { type: "integer", minimum: 1, maximum: 100, default: 25 },
-          },
-        ],
-        responses: {
-          "200": {
-            description: "Recent webhook deliveries",
-            content: {
-              "application/json": {
-                schema: {
-                  type: "array",
-                  items: { $ref: "#/components/schemas/WebhookDelivery" },
-                },
-              },
-            },
-          },
-          "401": {
-            description: "Unauthorized",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-          "404": {
-            description: "Webhook not found",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-        },
-      },
-    },
+    const payload: ReceiptPayload = {
+      paymentId: payment.id,
+      resourceId: payment.resourceId,
+      payer: payment.payer,
+      recipient: payment.recipient,
+      amountStroops: String(payment.amountStroops),
+      txHash: payment.txHash,
+      settledAt: payment.settledAt instanceof Date
+        ? payment.settledAt.toISOString()
+        : String(payment.settledAt),
+    };
 
-    // ── Resources ───────────────────────────────────────────────────────────
-    "/resources": {
-      get: {
-        tags: ["Resources"],
-        summary: "Browse public resource catalog",
-        operationId: "listResources",
-        parameters: [
-          {
-            name: "verificationStatus",
-            in: "query",
-            required: false,
-            schema: { type: "string", enum: ["verified", "pending", "rejected"] },
-            description: "Filter by AI verification status.",
-          },
-          {
-            name: "minPrice",
-            in: "query",
-            required: false,
-            schema: { type: "string", pattern: "^\\d+(\\.\\d+)?$" },
-            description: "Minimum USDC price filter.",
-          },
-          {
-            name: "maxPrice",
-            in: "query",
-            required: false,
-            schema: { type: "string", pattern: "^\\d+(\\.\\d+)?$" },
-            description: "Maximum USDC price filter.",
-          },
-          {
-            name: "resourceType",
-            in: "query",
-            required: false,
-            schema: { type: "string", enum: ["file", "link"] },
-            description: "Filter by resource type.",
-          },
-          {
-            name: "owner",
-            in: "query",
-            required: false,
-            schema: { type: "string" },
-            description: "Filter by publisher wallet address.",
-          },
-          {
-            name: "search",
-            in: "query",
-            required: false,
-            schema: { type: "string" },
-            description: "Filter resources by title or description (case-insensitive)",
-          },
-          {
-            name: "sort",
-            in: "query",
-            required: false,
-            schema: {
-              type: "string",
-              enum: ["newest", "price_asc", "price_desc", "title"],
-            },
-            description: "Sort order. Defaults to newest first.",
-          },
-          {
-            name: "limit",
-            in: "query",
-            required: false,
-            schema: { type: "integer", minimum: 1, maximum: 100, default: 20 },
-            description: "Max number of resources to return (1-100, default 20).",
-          },
-          {
-            name: "offset",
-            in: "query",
-            required: false,
-            schema: { type: "integer", minimum: 0, default: 0 },
-            description: "Number of resources to skip for pagination.",
-          },
-        ],
-        responses: {
-          "200": {
-            description:
-              "Array of listed resources. Pagination metadata is returned via the " +
-              "X-Total-Count, X-Limit, X-Offset, and X-Next-Offset response headers " +
-              "(X-Next-Offset is omitted on the last page).",
-            content: {
-              "application/json": {
-                schema: { type: "array", items: { $ref: "#/components/schemas/Resource" } },
-              },
-            },
-            headers: {
-              "X-Total-Count": {
-                schema: { type: "integer" },
-                description: "Total number of matching resources across all pages.",
-              },
-              "X-Limit": {
-                schema: { type: "integer" },
-                description: "The page size used for this response.",
-              },
-              "X-Offset": {
-                schema: { type: "integer" },
-                description: "The offset used for this response.",
-              },
-              "X-Next-Offset": {
-                schema: { type: "integer" },
-                description: "Offset to use for the next page. Omitted on the last page.",
-              },
-            },
-          },
-          "400": {
-            description: "Invalid query parameters",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-        },
-      },
-      post: {
-        tags: ["Resources"],
-        summary: "Publish a new resource (file or link)",
-        operationId: "publishResource",
-        security: [{ ApiKeyAuth: [], RequestSignature: [] }],
-        requestBody: {
-          required: true,
-          content: {
-            "multipart/form-data": {
-              schema: {
-                type: "object",
-                required: ["title", "price"],
-                properties: {
-                  title: { type: "string" },
-                  description: { type: "string" },
-                  price: { type: "string", examples: ["0.50"], description: "USDC price" },
-                  walletAddress: { type: "string", description: "Override publisher wallet" },
-                  file: {
-                    type: "string",
-                    contentEncoding: "binary",
-                    description: "File upload (omit for link resource)",
-                  },
-                  externalUrl: {
-                    type: "string",
-                    format: "uri",
-                    description: "Required when not uploading a file",
-                  },
-                },
-              },
-            },
-            "application/json": {
-              schema: {
-                type: "object",
-                required: ["title", "price", "externalUrl"],
-                properties: {
-                  title: { type: "string" },
-                  description: { type: "string" },
-                  price: { type: "string", examples: ["0.50"] },
-                  walletAddress: { type: "string" },
-                  externalUrl: { type: "string", format: "uri" },
-                },
-              },
-            },
-          },
-        },
-        responses: {
-          "201": {
-            description: "Resource created",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Resource" } } },
-          },
-          "400": {
-            description: "Validation error",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-          "401": {
-            description: "Unauthorized",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-          "409": {
-            description: "Idempotent request already in progress",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-          "429": {
-            description: "Rate limit exceeded",
-            content: {
-              "application/json": { schema: { $ref: "#/components/schemas/RateLimitError" } },
-            },
-          },
-        },
-      },
-    },
-    "/resources/{id}/meta": {
-      get: {
-        tags: ["Resources"],
-        summary: "Get resource preview metadata (no payment required)",
-        operationId: "getResourceMeta",
-        parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
-        responses: {
-          "200": {
-            description: "Resource metadata",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Resource" } } },
-          },
-          "404": {
-            description: "Not found",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-        },
-      },
-    },
-    "/resources/{id}/verification": {
-      get: {
-        tags: ["Resources"],
-        summary: "Get verification status and details",
-        operationId: "getResourceVerification",
-        parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
-        responses: {
-          "200": {
-            description: "Verification details",
-            content: {
-              "application/json": { schema: { $ref: "#/components/schemas/VerificationResult" } },
-            },
-          },
-          "404": {
-            description: "Not found",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-        },
-      },
-    },
-    "/resources/{id}/thumbnail": {
-      get: {
-        tags: ["Resources"],
-        summary: "Download public image thumbnail for a resource",
-        operationId: "getResourceThumbnail",
-        parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
-        responses: {
-          "200": {
-            description: "Thumbnail image bytes",
-            content: {
-              "image/*": {
-                schema: { type: "string", contentEncoding: "binary" },
-              },
-            },
-          },
-          "404": {
-            description: "Thumbnail not found",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-        },
-      },
-    },
-    "/resources/{id}": {
-      get: {
-        tags: ["Resources"],
-        summary: "Access a resource (x402 paywalled)",
-        operationId: "accessResource",
-        description:
-          "Returns the resource content or a redirect URL after x402 payment. Responds with HTTP 402 if payment is missing.",
-        parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
-        security: [{ X402Payment: [] }],
-        responses: {
-          "200": { description: "Resource content or link URL delivered" },
-          "402": { description: "Payment required (x402)" },
-          "404": {
-            description: "Not found or not listed",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-          "409": {
-            description: "Price mismatch between DB and on-chain registry",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-          "503": {
-            description: "On-chain price lookup failed",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-        },
-      },
-      delete: {
-        tags: ["Resources"],
-        summary: "Delist a resource (owner only)",
-        operationId: "delistResource",
-        security: [{ ApiKeyAuth: [], RequestSignature: [] }],
-        parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
-        responses: {
-          "200": {
-            description: "Resource delisted",
-            content: {
-              "application/json": {
-                schema: {
-                  type: "object",
-                  required: ["message", "id"],
-                  properties: {
-                    message: { type: "string" },
-                    id: { type: "string" },
-                  },
-                },
-              },
-            },
-          },
-          "401": {
-            description: "Unauthorized",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-          "404": {
-            description: "Not found or not owned",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-        },
-      },
-    },
-    "/resources/{id}/register/prepare": {
-      get: {
-        tags: ["Resources"],
-        summary: "Build unsigned on-chain register transaction",
-        operationId: "prepareRegister",
-        security: [{ ApiKeyAuth: [] }],
-        parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
-        responses: {
-          "200": {
-            description: "Unsigned XDR + metadata",
-            content: {
-              "application/json": { schema: { $ref: "#/components/schemas/UnsignedTxResponse" } },
-            },
-          },
-          "400": {
-            description: "Resource not verified",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-          "401": {
-            description: "Unauthorized",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-          "403": {
-            description: "Forbidden",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-          "404": {
-            description: "Not found",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-          "409": {
-            description: "Already registered",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-        },
-      },
-    },
-    "/resources/{id}/register": {
-      post: {
-        tags: ["Resources"],
-        summary: "Submit signed register transaction to Soroban",
-        operationId: "registerResource",
-        security: [{ ApiKeyAuth: [], RequestSignature: [] }],
-        parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
-        requestBody: {
-          content: {
-            "application/json": {
-              schema: {
-                type: "object",
-                properties: {
-                  signedXdr: {
-                    type: "string",
-                    description:
-                      "Signed Stellar transaction XDR (omit to use legacy server-signed flow)",
-                  },
-                },
-              },
-            },
-          },
-        },
-        responses: {
-          "200": {
-            description: "Registration result",
-            content: {
-              "application/json": {
-                schema: {
-                  type: "object",
-                  properties: {
-                    id: { type: "string" },
-                    onchainStatus: { type: "string" },
-                    txHash: { type: "string" },
-                  },
-                },
-              },
-            },
-          },
-          "400": {
-            description: "Not verified",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-          "401": {
-            description: "Unauthorized",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-          "409": {
-            description: "Already registered or pending",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-          "502": {
-            description: "On-chain submission failed",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-        },
-      },
-    },
-    "/resources/{id}/price/prepare": {
-      post: {
-        tags: ["Resources"],
-        summary: "Build unsigned set_price transaction",
-        operationId: "preparePriceUpdate",
-        security: [{ ApiKeyAuth: [], RequestSignature: [] }],
-        parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
-        requestBody: {
-          required: true,
-          content: {
-            "application/json": {
-              schema: {
-                type: "object",
-                required: ["price"],
-                properties: { price: { type: "string", examples: ["1.00"] } },
-              },
-            },
-          },
-        },
-        responses: {
-          "200": {
-            description: "Unsigned XDR",
-            content: {
-              "application/json": { schema: { $ref: "#/components/schemas/UnsignedTxResponse" } },
-            },
-          },
-          "401": {
-            description: "Unauthorized",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-          "403": {
-            description: "Forbidden",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-          "404": {
-            description: "Not found",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-        },
-      },
-    },
-    "/resources/{id}/price": {
-      post: {
-        tags: ["Resources"],
-        summary: "Submit signed set_price transaction and sync DB",
-        operationId: "updatePrice",
-        security: [{ ApiKeyAuth: [], RequestSignature: [] }],
-        parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
-        requestBody: {
-          required: true,
-          content: {
-            "application/json": {
-              schema: {
-                type: "object",
-                required: ["signedXdr", "price"],
-                properties: {
-                  signedXdr: { type: "string" },
-                  price: { type: "string", examples: ["1.00"] },
-                },
-              },
-            },
-          },
-        },
-        responses: {
-          "200": {
-            description: "Price updated",
-            content: {
-              "application/json": {
-                schema: {
-                  type: "object",
-                  properties: {
-                    id: { type: "string" },
-                    price: { type: "string" },
-                    status: { type: "string" },
-                  },
-                },
-              },
-            },
-          },
-          "401": {
-            description: "Unauthorized",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-          "502": {
-            description: "Transaction failed",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-          "504": {
-            description: "Confirmation timeout",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-        },
-      },
-    },
-    "/resources/{id}/ownership/prepare": {
-      post: {
-        tags: ["Resources"],
-        summary: "Build unsigned transfer_ownership transaction",
-        operationId: "prepareOwnershipTransfer",
-        security: [{ ApiKeyAuth: [], RequestSignature: [] }],
-        parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
-        requestBody: {
-          required: true,
-          content: {
-            "application/json": {
-              schema: {
-                type: "object",
-                required: ["newCreator"],
-                properties: {
-                  newCreator: { type: "string", description: "New owner Stellar address" },
-                },
-              },
-            },
-          },
-        },
-        responses: {
-          "200": {
-            description: "Unsigned XDR",
-            content: {
-              "application/json": { schema: { $ref: "#/components/schemas/UnsignedTxResponse" } },
-            },
-          },
-          "401": {
-            description: "Unauthorized",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-          "403": {
-            description: "Forbidden",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-          "404": {
-            description: "Not found",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-        },
-      },
-    },
-    "/resources/{id}/ownership": {
-      post: {
-        tags: ["Resources"],
-        summary: "Submit signed transfer_ownership transaction and sync DB",
-        operationId: "transferOwnership",
-        security: [{ ApiKeyAuth: [], RequestSignature: [] }],
-        parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
-        requestBody: {
-          required: true,
-          content: {
-            "application/json": {
-              schema: {
-                type: "object",
-                required: ["signedXdr", "newCreator"],
-                properties: {
-                  signedXdr: { type: "string" },
-                  newCreator: { type: "string" },
-                },
-              },
-            },
-          },
-        },
-        responses: {
-          "200": {
-            description: "Ownership transferred",
-            content: {
-              "application/json": {
-                schema: {
-                  type: "object",
-                  properties: {
-                    id: { type: "string" },
-                    newCreator: { type: "string" },
-                    status: { type: "string" },
-                  },
-                },
-              },
-            },
-          },
-          "401": {
-            description: "Unauthorized",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-          "502": {
-            description: "Transaction failed",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-          "504": {
-            description: "Confirmation timeout",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-        },
-      },
-    },
+    const { signature, signerPublicKey } = signPayload(payload);
 
-    // ── Payments ────────────────────────────────────────────────────────────
-    "/payments/{id}/receipt": {
-      get: {
-        tags: ["Payments"],
-        summary: "Fetch payment receipt by payment ID",
-        operationId: "getPaymentReceipt",
-        parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
-        responses: {
-          "200": {
-            description: "Payment receipt",
-            content: {
-              "application/json": { schema: { $ref: "#/components/schemas/PaymentReceipt" } },
-            },
-          },
-          "404": {
-            description: "Receipt not found",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-        },
-      },
-    },
-    "/buyers/{address}/payments": {
-      get: {
-        tags: ["Payments"],
-        summary: "List payment history for a buyer wallet address",
-        operationId: "getBuyerPayments",
-        parameters: [
-          {
-            name: "address",
-            in: "path",
-            required: true,
-            schema: { type: "string" },
-            description: "Buyer Stellar wallet address",
-          },
-        ],
-        responses: {
-          "200": {
-            description: "Array of buyer payment receipts",
-            content: {
-              "application/json": {
-                schema: {
-                  type: "array",
-                  items: { $ref: "#/components/schemas/PaymentReceipt" },
-                },
-              },
-            },
-          },
-        },
-      },
-    },
+    const receipt: SignedReceipt = {
+      ...payload,
+      signature,
+      signerPublicKey,
+      signatureAlg: SIGNATURE_ALG,
+    };
 
-    // ── Registry ────────────────────────────────────────────────────────────
-    "/registry/status": {
-      get: {
-        tags: ["Registry"],
-        summary: "On-chain registry metadata and resource count",
-        operationId: "getRegistryStatus",
-        responses: {
-          "200": {
-            description: "Registry status",
-            content: {
-              "application/json": {
-                schema: { $ref: "#/components/schemas/RegistryStatusResponse" },
-              },
-            },
-          },
-          "503": {
-            description: "Registry unavailable",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-        },
-      },
-    },
+    return res.json(receipt);
+  } catch (err) {
+    logger.error({ err }, 'Failed to generate payment receipt');
+    return res.status(500).json({ error: 'Failed to generate receipt' });
+  }
+});
 
-    // ── Verify ──────────────────────────────────────────────────────────────
-    "/verify-content": {
-      post: {
-        tags: ["Verify"],
-        summary: "AI originality check (x402 paywalled)",
-        operationId: "verifyContent",
-        description: `Requires an x402 payment of $${0.1} USDC. Returns originality analysis.`,
-        security: [{ X402Payment: [] }],
-        requestBody: {
-          required: true,
-          content: {
-            "application/json": {
-              schema: {
-                type: "object",
-                required: ["content"],
-                properties: {
-                  content: { type: "string", description: "Text content to verify" },
-                  resourceId: {
-                    type: "string",
-                    description: "Optional — saves result to this resource",
-                  },
-                },
-              },
-            },
-          },
-        },
-        responses: {
-          "200": {
-            description: "Verification result",
-            content: {
-              "application/json": { schema: { $ref: "#/components/schemas/VerificationResult" } },
-            },
-          },
-          "402": { description: "Payment required (x402)" },
-          "429": {
-            description: "Rate limit exceeded",
-            content: {
-              "application/json": { schema: { $ref: "#/components/schemas/RateLimitError" } },
-            },
-          },
-        },
-      },
-    },
-    "/agent/status": {
-      get: {
-        tags: ["Verify"],
-        summary: "Public agent stats and recent verification activity",
-        operationId: "getAgentStatus",
-        responses: {
-          "200": {
-            description: "Agent status",
-            content: {
-              "application/json": { schema: { $ref: "#/components/schemas/AgentStatusResponse" } },
-            },
-          },
-        },
-      },
-    },
+router.post('/receipts/verify', (req: Request, res: Response) => {
+  const parsed = verifyReceiptSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ valid: false, error: 'Invalid receipt payload' });
+  }
+  const valid = verifyReceipt(parsed.data as SignedReceipt);
+  return res.json({ valid });
+});
 
-    // ── Observability & Docs ────────────────────────────────────────────────
-    "/metrics": {
-      get: {
-        tags: ["Observability"],
-        summary: "Prometheus metrics exposition endpoint",
-        operationId: "getMetrics",
-        security: [{ MetricsBearerAuth: [] }, {}],
-        responses: {
-          "200": {
-            description: "Prometheus text exposition format",
-            content: {
-              "text/plain": {
-                schema: { type: "string" },
-              },
-            },
-          },
-          "401": {
-            description: "Unauthorized when METRICS_TOKEN or CIDR allowlist is enforced",
-            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
-          },
-        },
-      },
-    },
-    "/openapi.json": {
-      get: {
-        tags: ["Observability"],
-        summary: "Machine-readable OpenAPI 3.1.0 specification",
-        operationId: "getOpenApiSpec",
-        responses: {
-          "200": {
-            description: "OpenAPI 3.1.0 JSON document",
-            content: {
-              "application/json": {
-                schema: { type: "object" },
-              },
-            },
-          },
-          "304": {
-            description: "Not Modified (matching If-None-Match ETag)",
-          },
-        },
-      },
-    },
-    "/docs": {
-      get: {
-        tags: ["Observability"],
-        summary: "Interactive Swagger UI documentation",
-        operationId: "getApiDocs",
-        responses: {
-          "200": {
-            description: "Swagger UI HTML page",
-            content: {
-              "text/html": {
-                schema: { type: "string" },
-              },
-            },
-          },
-        },
-      },
-    },
-  },
-} as const;
+export default router;
