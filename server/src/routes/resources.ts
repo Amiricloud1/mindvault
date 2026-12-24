@@ -22,6 +22,8 @@ import {
   createLinkResource,
   listCatalog,
   countCatalog,
+  decodeCatalogCursor,
+  encodeCatalogCursor,
   getResourceMeta,
   getVerificationDetails,
   delistResource,
@@ -155,10 +157,11 @@ router.post(
 
 // GET /resources — browse catalog (public)
 //
-// Pagination (#162): `limit` (default 20, max 100) and `offset` control the page.
-// Metadata for fetching the next page is returned via response headers rather
-// than the body, so the response stays a plain array for existing clients:
-//   X-Total-Count, X-Limit, X-Offset, X-Next-Offset (omitted on the last page)
+// Pagination (#162, #349): supports opaque keyset `cursor` pagination alongside
+// backward-compatible `limit` (default 20, max 100) and `offset`.
+// Metadata for fetching the next page is returned via response headers so the
+// body stays a plain array for existing clients:
+//   X-Total-Count, X-Limit, X-Offset, X-Has-More, X-Next-Cursor, X-Next-Offset
 //
 // Sorting (#163): `sort` accepts newest (default), price_asc, price_desc, title.
 router.get("/resources", async (req, res) => {
@@ -168,22 +171,39 @@ router.get("/resources", async (req, res) => {
     return;
   }
 
+  if (parsed.data.cursor !== undefined && !decodeCatalogCursor(parsed.data.cursor)) {
+    res.status(400).json({ error: "Invalid cursor" });
+    return;
+  }
+
   const hasFilters = Object.values(parsed.data).some((v) => v !== undefined);
   const limit = parsed.data.limit ?? CATALOG_DEFAULT_LIMIT;
-  const offset = parsed.data.offset ?? 0;
+  const offset = parsed.data.cursor ? 0 : (parsed.data.offset ?? 0);
 
-  const filters = { ...parsed.data, limit, offset };
+  // Fetch limit + 1 when using cursor pagination to accurately compute hasMore & nextCursor.
+  const filters = parsed.data.cursor
+    ? { ...parsed.data, limit: limit + 1, offset: 0 }
+    : { ...parsed.data, limit, offset };
 
-  const [catalog, total] = await Promise.all([
+  const [rawCatalog, total] = await Promise.all([
     listCatalog(filters),
     countCatalog(hasFilters ? parsed.data : undefined),
   ]);
 
-  const nextOffset = offset + catalog.length < total ? offset + catalog.length : null;
+  const hasMore = parsed.data.cursor
+    ? rawCatalog.length > limit
+    : offset + rawCatalog.length < total;
+  const catalog = parsed.data.cursor && hasMore ? rawCatalog.slice(0, limit) : rawCatalog;
+  const nextOffset = !parsed.data.cursor && hasMore ? offset + catalog.length : null;
+  const lastItem = catalog[catalog.length - 1];
+  const nextCursor =
+    hasMore && lastItem ? encodeCatalogCursor(lastItem.createdAt, lastItem.id) : null;
 
   res.setHeader("X-Total-Count", String(total));
   res.setHeader("X-Limit", String(limit));
   res.setHeader("X-Offset", String(offset));
+  res.setHeader("X-Has-More", String(hasMore));
+  if (nextCursor !== null) res.setHeader("X-Next-Cursor", nextCursor);
   if (nextOffset !== null) res.setHeader("X-Next-Offset", String(nextOffset));
 
   res.json(

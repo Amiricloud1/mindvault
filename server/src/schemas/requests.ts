@@ -85,11 +85,13 @@ export const catalogQuerySchema = z
       .regex(/^\d+(\.\d+)?$/, "must be a non-negative number")
       .optional(),
     search: z.string().optional(),
+    tag: z.string().min(1).optional(),
     resourceType: z.enum(["file", "link"]).optional(),
     owner: z.string().optional(),
     sort: z.enum(catalogSortValues).optional(),
     limit: z.coerce.number().int().min(1).max(CATALOG_MAX_LIMIT).optional(),
     offset: z.coerce.number().int().min(0).optional(),
+    cursor: z.string().min(1).optional(),
   })
   .strict()
   .refine(
