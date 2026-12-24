@@ -25,37 +25,42 @@ export function useAsync<T>(
   const [status, setStatus] = useState<AsyncStatus>("idle");
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const retryCount = useRef(0);
+  const activeController = useRef<AbortController | null>(null);
+  const requestId = useRef(0);
 
   const run = useCallback(() => {
+    activeController.current?.abort();
     const controller = new AbortController();
+    activeController.current = controller;
+    const currentRequestId = ++requestId.current;
     setStatus("loading");
     setError(null);
 
     fn(controller.signal)
       .then((result) => {
-        if (!controller.signal.aborted) {
+        if (!controller.signal.aborted && requestId.current === currentRequestId) {
           setData(result);
           setStatus("success");
         }
       })
       .catch((err: unknown) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || requestId.current !== currentRequestId) return;
         const message =
           err instanceof Error ? err.message : "An unexpected error occurred. Please try again.";
         setError(message);
         setStatus("error");
       });
-
-    return () => controller.abort();
   }, deps);
 
   useEffect(() => {
-    return run();
+    run();
+    return () => {
+      activeController.current?.abort();
+      activeController.current = null;
+    };
   }, [run]);
 
   const retry = useCallback(() => {
-    retryCount.current += 1;
     run();
   }, [run]);
 

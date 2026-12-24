@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useTransferOwnership } from "../hooks/useTransferOwnership.js";
 import { ModalDialog } from "./ModalDialog.js";
+import { ExplorerLink } from "./ExplorerLink.js";
 
 interface Props {
   resourceId: string;
@@ -20,10 +21,8 @@ const STATUS_LABELS: Record<string, string> = {
 
 export function TransferOwnershipModal({ resourceId, apiKey, onClose, onConfirmed }: Props) {
   const [newCreator, setNewCreator] = useState("");
-  const { status, newOwner, error, networkWarning, transferOwnership } = useTransferOwnership(
-    resourceId,
-    apiKey,
-  );
+  const { status, newOwner, error, networkWarning, txHash, transferOwnership } =
+    useTransferOwnership(resourceId, apiKey);
   const confirmedRef = useRef(false);
 
   const busy = ["preparing", "signing", "submitting"].includes(status);
@@ -89,6 +88,14 @@ export function TransferOwnershipModal({ resourceId, apiKey, onClose, onConfirme
         {status === "confirmed" && newOwner && (
           <p className="break-all text-sm font-medium text-green-600 dark:text-green-400">
             Ownership transferred to {newOwner}.
+            {txHash && (
+              <>
+                {" "}
+                <ExplorerLink type="tx" value={txHash}>
+                  View transaction
+                </ExplorerLink>
+              </>
+            )}
           </p>
         )}
 

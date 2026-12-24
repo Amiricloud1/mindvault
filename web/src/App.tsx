@@ -75,6 +75,7 @@ export default function App() {
   const [showPublish, setShowPublish] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [catalogRefreshKey, setCatalogRefreshKey] = useState(0);
+  const [creatorRefreshKey, setCreatorRefreshKey] = useState(0);
 
   const { theme, toggleTheme } = useTheme();
   const wallet = useWalletConnection();
@@ -99,7 +100,7 @@ export default function App() {
     status: registryStatus,
     data: registryData,
     retry: retryRegistry,
-  } = useAsync<{ resourceCount: number }>((_signal) => fetchRegistryStatus(), []);
+  } = useAsync<{ resourceCount: number }>((signal) => fetchRegistryStatus(signal), []);
 
   const handleFiltersChange = useCallback(
     (next: CatalogFilters) => {
@@ -151,12 +152,12 @@ export default function App() {
 
   function handlePriceConfirmed(id: string, price: string) {
     applyOverride(id, { price });
-    setActiveModal(null);
+    setCreatorRefreshKey((key) => key + 1);
   }
 
   function handleOwnershipConfirmed(id: string, newCreator: string) {
     applyOverride(id, { walletAddress: newCreator });
-    setActiveModal(null);
+    setCreatorRefreshKey((key) => key + 1);
   }
 
   function handleRegistrationConfirmed(id: string, _txHash: string) {
@@ -470,6 +471,7 @@ export default function App() {
 
               {route.name === "creator" && (
                 <CreatorPage
+                  key={creatorRefreshKey}
                   apiKey={API_KEY}
                   onEditPrice={(resource) => setActiveModal({ kind: "editPrice", resource })}
                   onTransferOwnership={(resource) =>

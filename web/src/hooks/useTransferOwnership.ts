@@ -10,9 +10,11 @@ export function useTransferOwnership(resourceId: string, apiKey: string) {
   const [newOwner, setNewOwner] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [networkWarning, setNetworkWarning] = useState<string | null>(null);
+  const [txHash, setTxHash] = useState<string | null>(null);
 
   async function transferOwnership(newCreator: string) {
     setError(null);
+    setTxHash(null);
     setNetworkWarning(null);
     try {
       // Step 1 — fetch unsigned XDR from the server
@@ -60,6 +62,7 @@ export function useTransferOwnership(resourceId: string, apiKey: string) {
       setStatus("submitting");
       const updated = await submitTransferOwnership(resourceId, signedXdr, newCreator, apiKey);
       setNewOwner(updated.newCreator);
+      setTxHash(updated.txHash ?? null);
       setStatus("confirmed");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unknown error");
@@ -67,5 +70,5 @@ export function useTransferOwnership(resourceId: string, apiKey: string) {
     }
   }
 
-  return { status, newOwner, error, networkWarning, transferOwnership };
+  return { status, newOwner, error, networkWarning, txHash, transferOwnership };
 }
