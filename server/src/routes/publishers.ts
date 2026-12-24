@@ -15,13 +15,44 @@ import {
 import { eq } from "drizzle-orm";
 import { db } from "../db/client.js";
 import { publishers } from "../db/schema.js";
+import {
+  issueWalletChallenge,
+  verifyAndConsumeWalletChallenge,
+} from "../lib/walletChallenge.js";
 
 const router: RouterType = Router();
 
-// POST /publishers — register a new publisher (public)
-router.post("/publishers", validate(publisherRegisterSchema), async (req, res) => {
+// GET /publishers/challenge — issue a single-use Stellar wallet ownership challenge
+router.get("/publishers/challenge", (req, res) => {
+  const walletAddress = req.query.walletAddress;
+  if (typeof walletAddress !== "string" || !walletAddress.trim()) {
+    res.status(400).json({ error: "walletAddress query parameter is required" });
+    return;
+  }
+
   try {
-    const { publisher, apiKey } = await registerPublisher(req.body);
+    const result = issueWalletChallenge(walletAddress.trim());
+    res.json(result);
+  } catch (err: any) {
+    res.status(400).json({ error: err.message ?? "Invalid walletAddress" });
+  }
+});
+
+// POST /publishers — register a new publisher (public, requires wallet signature challenge)
+router.post("/publishers", validate(publisherRegisterSchema), async (req, res) => {
+  const { name, email, walletAddress, challenge, signature } = req.body;
+  const verified = verifyAndConsumeWalletChallenge({
+    walletAddress,
+    challenge,
+    signature,
+  });
+  if (!verified.ok) {
+    res.status(401).json({ error: verified.error });
+    return;
+  }
+
+  try {
+    const { publisher, apiKey } = await registerPublisher({ name, email, walletAddress });
     res.status(201).json({
       id: publisher.id,
       name: publisher.name,
@@ -39,14 +70,13 @@ router.post("/publishers", validate(publisherRegisterSchema), async (req, res) =
   }
 });
 
-// GET /publishers/wallet/:address — look up publisher by wallet (public)
+// GET /publishers/wallet/:address — look up publisher by wallet (public, no email PII)
 router.get("/publishers/wallet/:address", async (req, res) => {
   const address = req.params.address as string;
   const publisher = await db
     .select({
       id: publishers.id,
       name: publishers.name,
-      email: publishers.email,
       walletAddress: publishers.walletAddress,
       createdAt: publishers.createdAt,
     })

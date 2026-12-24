@@ -5,6 +5,8 @@ export const publisherRegisterSchema = z
     name: z.string().min(1),
     email: z.email(),
     walletAddress: z.string().min(1),
+    challenge: z.string().min(1),
+    signature: z.string().min(1),
   })
   .strict();
 
