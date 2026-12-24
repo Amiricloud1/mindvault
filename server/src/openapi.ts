@@ -131,6 +131,276 @@ router.get('/:id/receipt', async (req: Request, res: Response) => {
     if (!payment) {
       return res.status(404).json({ error: 'Payment not found' });
     }
+    // ── Publishers ──────────────────────────────────────────────────────────
+    "/publishers/challenge": {
+      get: {
+        tags: ["Publishers"],
+        summary: "Issue a Stellar wallet ownership challenge",
+        operationId: "getPublisherWalletChallenge",
+        parameters: [
+          {
+            name: "walletAddress",
+            in: "query",
+            required: true,
+            schema: { type: "string" },
+            description: "Stellar wallet address to verify",
+          },
+        ],
+        responses: {
+          "200": {
+            description: "Challenge issued",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    challenge: { type: "string" },
+                    expiresAt: { type: "string", format: "date-time" },
+                  },
+                },
+              },
+            },
+          },
+          "400": {
+            description: "Invalid wallet address",
+            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
+          },
+        },
+      },
+    },
+    "/publishers": {
+      post: {
+        tags: ["Publishers"],
+        summary: "Register a new publisher",
+        operationId: "registerPublisher",
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: { $ref: "#/components/schemas/PublisherRegisterRequest" },
+            },
+          },
+        },
+        responses: {
+          "201": {
+            description: "Publisher created — API key shown once",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/PublisherRegisterResponse" },
+              },
+            },
+          },
+          "400": {
+            description: "Validation error",
+            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
+          },
+          "409": {
+            description: "Email already registered",
+            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
+          },
+        },
+      },
+    },
+    "/publishers/wallet/{address}": {
+      get: {
+        tags: ["Publishers"],
+        summary: "Look up publisher by wallet address",
+        operationId: "getPublisherByWallet",
+        parameters: [
+          {
+            name: "address",
+            in: "path",
+            required: true,
+            schema: { type: "string" },
+            description: "Stellar wallet address",
+          },
+        ],
+        responses: {
+          "200": {
+            description: "Publisher found",
+            content: { "application/json": { schema: { $ref: "#/components/schemas/Publisher" } } },
+          },
+          "404": {
+            description: "Not found",
+            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
+          },
+        },
+      },
+    },
+    "/publishers/me": {
+      get: {
+        tags: ["Publishers"],
+        summary: "Get own publisher profile",
+        operationId: "getMyProfile",
+        security: [{ ApiKeyAuth: [] }],
+        responses: {
+          "200": {
+            description: "Own profile",
+            content: { "application/json": { schema: { $ref: "#/components/schemas/Publisher" } } },
+          },
+          "401": {
+            description: "Missing or invalid API key",
+            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
+          },
+        },
+      },
+    },
+    "/publishers/me/api-key/rotate": {
+      post: {
+        tags: ["Publishers"],
+        summary: "Rotate own publisher API key",
+        operationId: "rotateMyApiKey",
+        security: [{ ApiKeyAuth: [] }],
+        responses: {
+          "200": {
+            description: "New API key issued",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    apiKey: { type: "string" },
+                    rotatedAt: { type: "string", format: "date-time" },
+                  },
+                },
+              },
+            },
+          },
+          "401": {
+            description: "Missing or invalid API key",
+            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
+          },
+        },
+      },
+    },
+    "/publishers/me/api-key/revoke": {
+      post: {
+        tags: ["Publishers"],
+        summary: "Revoke own publisher API key",
+        operationId: "revokeMyApiKey",
+        security: [{ ApiKeyAuth: [] }],
+        responses: {
+          "200": {
+            description: "API key revoked",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    revoked: { type: "boolean" },
+                    revokedAt: { type: "string", format: "date-time" },
+                  },
+                },
+              },
+            },
+          },
+          "401": {
+            description: "Missing or invalid API key",
+            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
+          },
+        },
+      },
+    },
+    "/publishers/me/resources": {
+      get: {
+        tags: ["Publishers"],
+        summary: "List own resources",
+        operationId: "getMyResources",
+        security: [{ ApiKeyAuth: [] }],
+        responses: {
+          "200": {
+            description: "Array of resources",
+            content: {
+              "application/json": {
+                schema: { type: "array", items: { $ref: "#/components/schemas/Resource" } },
+              },
+            },
+          },
+          "401": {
+            description: "Unauthorized",
+            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
+          },
+        },
+      },
+    },
+    "/publishers/me/analytics": {
+      get: {
+        tags: ["Publishers"],
+        summary: "Earnings and stats for own resources",
+        operationId: "getMyAnalytics",
+        security: [{ ApiKeyAuth: [] }],
+        responses: {
+          "200": {
+            description: "Analytics summary",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    summary: {
+                      type: "object",
+                      properties: {
+                        totalEarned: { type: "string" },
+                        currency: { type: "string" },
+                        totalSales: { type: "integer" },
+                        totalResources: { type: "integer" },
+                        listedResources: { type: "integer" },
+                        verification: {
+                          type: "object",
+                          properties: {
+                            verified: { type: "integer" },
+                            rejected: { type: "integer" },
+                            pending: { type: "integer" },
+                          },
+                        },
+                      },
+                    },
+                    resources: { type: "array", items: { $ref: "#/components/schemas/Resource" } },
+                  },
+                },
+              },
+            },
+          },
+          "401": {
+            description: "Unauthorized",
+            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
+          },
+        },
+      },
+    },
+    "/publishers/leaderboard": {
+      get: {
+        tags: ["Publishers"],
+        summary: "Public creator leaderboard sorted by earnings",
+        operationId: "getLeaderboard",
+        responses: {
+          "200": {
+            description: "Leaderboard array",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "array",
+                  items: {
+                    type: "object",
+                    properties: {
+                      id: { type: "string" },
+                      name: { type: "string" },
+                      walletAddress: { type: "string" },
+                      joinedAt: { type: "string", format: "date-time" },
+                      totalResources: { type: "integer" },
+                      listedResources: { type: "integer" },
+                      verifiedResources: { type: "integer" },
+                      totalSales: { type: "integer" },
+                      totalEarned: { type: "string" },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
 
     const payload: ReceiptPayload = {
       paymentId: payment.id,
