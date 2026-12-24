@@ -190,6 +190,14 @@ export const cacheMisses = new Counter({
   registers: [metricsRegistry],
 });
 
+// Cache evictions (bounded LRU/TTL caches, e.g. dynamicPaywall middlewareCache)
+export const cacheEvictions = new Counter({
+  name: "cache_evictions_total",
+  help: "Total cache entries evicted due to capacity or TTL expiry",
+  labelNames: ["cache"] as const,
+  registers: [metricsRegistry],
+});
+
 // On-chain receipt reconciliation (#365)
 export const reconciliationDiscrepancies = new Gauge({
   name: "reconciliation_discrepancies",
@@ -207,6 +215,9 @@ export const reconciliationCheckedPayments = new Gauge({
 export const reconciliationLastRunTimestamp = new Gauge({
   name: "reconciliation_last_run_timestamp_seconds",
   help: "Unix timestamp (seconds) of the last completed receipt reconciliation run",
+  registers: [metricsRegistry],
+});
+
 // OpenRouter verification latency, spend, and circuit-breaker metrics (#357)
 export const openrouterLatencySeconds = new Histogram({
   name: "openrouter_request_duration_seconds",
