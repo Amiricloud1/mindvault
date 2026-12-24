@@ -35,3 +35,28 @@ export async function getPublisherById(id: string) {
 export async function getPublisherResources(publisherId: string) {
   return db.select().from(resources).where(eq(resources.publisherId, publisherId));
 }
+
+export async function rotatePublisherApiKey(publisherId: string) {
+  const apiKey = generateApiKey();
+  const apiKeyHash = hashApiKey(apiKey);
+  const rotatedAt = new Date();
+
+  const [updated] = await db
+    .update(publishers)
+    .set({ apiKeyHash, apiKeyRevokedAt: null })
+    .where(eq(publishers.id, publisherId))
+    .returning();
+
+  return updated ? { apiKey, rotatedAt } : null;
+}
+
+export async function revokePublisherApiKey(publisherId: string) {
+  const revokedAt = new Date();
+  const [updated] = await db
+    .update(publishers)
+    .set({ apiKeyRevokedAt: revokedAt })
+    .where(eq(publishers.id, publisherId))
+    .returning();
+
+  return updated ? { revoked: true, revokedAt } : null;
+}

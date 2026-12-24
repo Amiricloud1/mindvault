@@ -32,6 +32,11 @@ export async function apiKeyAuth(req: Request, res: Response, next: NextFunction
     return;
   }
 
+  if (publisher.apiKeyRevokedAt) {
+    res.status(401).json({ error: "API key has been revoked" });
+    return;
+  }
+
   req.publisher = publisher;
   next();
 }

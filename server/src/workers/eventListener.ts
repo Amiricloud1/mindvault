@@ -1,9 +1,6 @@
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
-import { join, dirname } from "node:path";
-import { fileURLToPath } from "node:url";
 import { eq } from "drizzle-orm";
 import { db } from "../db/client.js";
-import { resources } from "../db/schema.js";
+import { eventCheckpoints, resources } from "../db/schema.js";
 import { config } from "../config.js";
 import { getLogger } from "../lib/logger.js";
 import { saveResourceTags } from "../services/resourceService.js";
@@ -11,9 +8,6 @@ import { stroopsToUsdc } from "../utils/usdc.js";
 
 const POLL_INTERVAL_MS = 30_000;
 const EVENT_PAGE_LIMIT = 100;
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const LEDGER_TRACKER_PATH = join(__dirname, "..", "..", "last-processed-ledger.json");
 
 const CONTRACT_ID = config.REGISTRY_CONTRACT_ID;
 
@@ -24,30 +18,45 @@ const EVENT_UPD_META = "updmeta";
 const EVENT_SET_TAGS = "settags";
 const EVENT_TRANSFER = "transfer";
 const EVENT_SET_LISTED = "setlisted";
+const EVENT_EMERGENCY_DELIST = "emdelist";
+const EVENT_REACTIVATE = "reactive";
+const EVENT_VERIFY = "verify";
+const EVENT_ATTESTATION_REVOKE = "attrevk";
+const EVENT_FLAG = "flag";
+const EVENT_UNFLAG = "unflag";
+const EVENT_DISPUTE = "dispute";
+const EVENT_TOMBSTONE = "tombstone";
 
 let intervalHandle: ReturnType<typeof setInterval> | null = null;
 let stopped = false;
 let activePoll: Promise<void> | null = null;
 
-function loadLastLedger(): number {
+export async function loadLastLedger(): Promise<number> {
   try {
-    if (existsSync(LEDGER_TRACKER_PATH)) {
-      const data = JSON.parse(readFileSync(LEDGER_TRACKER_PATH, "utf-8"));
-      return data.lastLedger ?? 0;
-    }
-  } catch {
-    // ignore corrupt file
+    const row = await db
+      .select({ lastLedger: eventCheckpoints.lastLedger })
+      .from(eventCheckpoints)
+      .where(eq(eventCheckpoints.contractId, CONTRACT_ID))
+      .then((rows) => rows[0] ?? null);
+    return row?.lastLedger ?? 0;
+  } catch (err) {
+    getLogger().error({ event: "ledger_checkpoint_read_error", err }, "failed to load last ledger");
+    return 0;
   }
-  return 0;
 }
 
-function saveLastLedger(ledger: number): void {
+export async function saveLastLedger(ledger: number): Promise<void> {
   try {
-    const dir = dirname(LEDGER_TRACKER_PATH);
-    if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-    writeFileSync(LEDGER_TRACKER_PATH, JSON.stringify({ lastLedger: ledger }));
+    const now = new Date();
+    await db
+      .insert(eventCheckpoints)
+      .values({ contractId: CONTRACT_ID, lastLedger: ledger, updatedAt: now })
+      .onConflictDoUpdate({
+        target: eventCheckpoints.contractId,
+        set: { lastLedger: ledger, updatedAt: now },
+      });
   } catch (err) {
-    getLogger().error({ event: "ledger_tracker_write_error", err }, "failed to save last ledger");
+    getLogger().error({ event: "ledger_checkpoint_write_error", err }, "failed to save last ledger");
   }
 }
 
@@ -266,10 +275,71 @@ async function handleSetListedEvent(event: SorobanEvent): Promise<void> {
   }
 }
 
+async function handleVerifyEvent(event: SorobanEvent): Promise<void> {
+  const id = extractResourceId(event.topic);
+  if (!id) return;
+
+  const entries = eventVector(event.value);
+  const rawStatus = entries && entries.length >= 2 ? eventString(entries[1]) : eventString(event.value);
+  const normalized = rawStatus?.toLowerCase();
+  const verificationStatus =
+    normalized === "verified" || normalized === "approved"
+      ? "verified"
+      : normalized === "rejected" || normalized === "failed"
+        ? "rejected"
+        : normalized === "pending"
+          ? "pending"
+          : null;
+
+  if (!verificationStatus) return;
+
+  await db
+    .update(resources)
+    .set({
+      verificationStatus,
+      listed: verificationStatus === "verified",
+    })
+    .where(eq(resources.id, id));
+
+  getLogger().info(
+    { event: "event_verify", resourceId: id, verificationStatus },
+    "synced verify event",
+  );
+}
+
+async function handleDelistLifecycleEvent(
+  event: SorobanEvent,
+  eventName: "emdelist" | "flag" | "dispute" | "tombstone" | "attrevk",
+): Promise<void> {
+  const id = extractResourceId(event.topic);
+  if (!id) return;
+
+  const patch: Partial<typeof resources.$inferInsert> = { listed: false };
+  if (eventName === "attrevk") {
+    patch.verificationStatus = "rejected";
+  } else if (eventName === "tombstone") {
+    patch.onchainStatus = "none";
+  }
+
+  await db.update(resources).set(patch).where(eq(resources.id, id));
+  getLogger().info({ event: `event_${eventName}`, resourceId: id }, `synced ${eventName} event`);
+}
+
+async function handleReactivateLifecycleEvent(
+  event: SorobanEvent,
+  eventName: "reactive" | "unflag",
+): Promise<void> {
+  const id = extractResourceId(event.topic);
+  if (!id) return;
+
+  await db.update(resources).set({ listed: true }).where(eq(resources.id, id));
+  getLogger().info({ event: `event_${eventName}`, resourceId: id }, `synced ${eventName} event`);
+}
+
 async function pollEvents(): Promise<void> {
-  const lastLedger = loadLastLedger();
+  const lastLedger = await loadLastLedger();
   if (lastLedger === 0) {
-    saveLastLedger(1);
+    await saveLastLedger(1);
     return;
   }
 
@@ -319,6 +389,30 @@ async function pollEvents(): Promise<void> {
           case EVENT_SET_LISTED:
             await handleSetListedEvent(event);
             break;
+          case EVENT_EMERGENCY_DELIST:
+            await handleDelistLifecycleEvent(event, "emdelist");
+            break;
+          case EVENT_REACTIVATE:
+            await handleReactivateLifecycleEvent(event, "reactive");
+            break;
+          case EVENT_VERIFY:
+            await handleVerifyEvent(event);
+            break;
+          case EVENT_ATTESTATION_REVOKE:
+            await handleDelistLifecycleEvent(event, "attrevk");
+            break;
+          case EVENT_FLAG:
+            await handleDelistLifecycleEvent(event, "flag");
+            break;
+          case EVENT_UNFLAG:
+            await handleReactivateLifecycleEvent(event, "unflag");
+            break;
+          case EVENT_DISPUTE:
+            await handleDelistLifecycleEvent(event, "dispute");
+            break;
+          case EVENT_TOMBSTONE:
+            await handleDelistLifecycleEvent(event, "tombstone");
+            break;
           default:
             getLogger().debug({ eventType }, "unknown event type from registry");
         }
@@ -330,7 +424,7 @@ async function pollEvents(): Promise<void> {
       }
     }
 
-    saveLastLedger(maxLedger + 1);
+    await saveLastLedger(maxLedger + 1);
   } catch (err) {
     getLogger().error({ event: "event_listener_poll_error", err }, "event polling failed");
   }

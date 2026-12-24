@@ -519,6 +519,62 @@ export const openApiSpec = {
         },
       },
     },
+    "/publishers/me/api-key/rotate": {
+      post: {
+        tags: ["Publishers"],
+        summary: "Rotate own publisher API key",
+        operationId: "rotateMyApiKey",
+        security: [{ ApiKeyAuth: [] }],
+        responses: {
+          "200": {
+            description: "New API key issued",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    apiKey: { type: "string" },
+                    rotatedAt: { type: "string", format: "date-time" },
+                  },
+                },
+              },
+            },
+          },
+          "401": {
+            description: "Missing or invalid API key",
+            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
+          },
+        },
+      },
+    },
+    "/publishers/me/api-key/revoke": {
+      post: {
+        tags: ["Publishers"],
+        summary: "Revoke own publisher API key",
+        operationId: "revokeMyApiKey",
+        security: [{ ApiKeyAuth: [] }],
+        responses: {
+          "200": {
+            description: "API key revoked",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    revoked: { type: "boolean" },
+                    revokedAt: { type: "string", format: "date-time" },
+                  },
+                },
+              },
+            },
+          },
+          "401": {
+            description: "Missing or invalid API key",
+            content: { "application/json": { schema: { $ref: "#/components/schemas/Error" } } },
+          },
+        },
+      },
+    },
     "/publishers/me/resources": {
       get: {
         tags: ["Publishers"],

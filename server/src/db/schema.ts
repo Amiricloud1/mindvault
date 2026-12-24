@@ -45,6 +45,7 @@ export const publishers = pgTable("publishers", {
   email: text("email").notNull().unique(),
   walletAddress: text("wallet_address").notNull(),
   apiKeyHash: text("api_key_hash").notNull(),
+  apiKeyRevokedAt: timestamp("api_key_revoked_at"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
 });
 
@@ -225,3 +226,28 @@ export const webhookDeliveries = pgTable(
     ),
   }),
 );
+
+// Idempotency records — persisted in Postgres for multi-instance / restart safety (#344)
+export const idempotencyKeys = pgTable(
+  "idempotency_keys",
+  {
+    key: text("key").primaryKey(),
+    publisherId: text("publisher_id").notNull(),
+    inProgress: boolean("in_progress").notNull().default(true),
+    status: integer("status"),
+    body: jsonb("body"),
+    expiresAt: timestamp("expires_at").notNull(),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    updatedAt: timestamp("updated_at").defaultNow().notNull(),
+  },
+  (table) => ({
+    expiresAtIdx: index("idx_idempotency_keys_expires_at").on(table.expiresAt),
+  }),
+);
+
+// Soroban event listener checkpoints — persisted in Postgres (#345)
+export const eventCheckpoints = pgTable("event_checkpoints", {
+  contractId: text("contract_id").primaryKey(),
+  lastLedger: integer("last_ledger").notNull(),
+  updatedAt: timestamp("updated_at").defaultNow().notNull(),
+});

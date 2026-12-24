@@ -2,7 +2,12 @@ import { Router, type Router as RouterType } from "express";
 import { apiKeyAuth } from "../middleware/apiKeyAuth.js";
 import { validate } from "../middleware/validate.js";
 import { publisherRegisterSchema } from "../schemas/requests.js";
-import { registerPublisher, getPublisherResources } from "../services/publisherService.js";
+import {
+  registerPublisher,
+  getPublisherResources,
+  rotatePublisherApiKey,
+  revokePublisherApiKey,
+} from "../services/publisherService.js";
 import {
   getPublisherAnalytics,
   getPublisherLeaderboard,
@@ -67,6 +72,26 @@ router.get("/publishers/me", apiKeyAuth, async (req, res) => {
     walletAddress: pub.walletAddress,
     createdAt: pub.createdAt,
   });
+});
+
+// POST /publishers/me/api-key/rotate — rotate own API key (authenticated)
+router.post("/publishers/me/api-key/rotate", apiKeyAuth, async (req, res) => {
+  const rotated = await rotatePublisherApiKey(req.publisher!.id);
+  if (!rotated) {
+    res.status(404).json({ error: "Publisher not found" });
+    return;
+  }
+  res.json(rotated);
+});
+
+// POST /publishers/me/api-key/revoke — revoke own API key (authenticated)
+router.post("/publishers/me/api-key/revoke", apiKeyAuth, async (req, res) => {
+  const revoked = await revokePublisherApiKey(req.publisher!.id);
+  if (!revoked) {
+    res.status(404).json({ error: "Publisher not found" });
+    return;
+  }
+  res.json(revoked);
 });
 
 // GET /publishers/me/resources — own resources (authenticated)
